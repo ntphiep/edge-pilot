@@ -13,7 +13,7 @@ import {
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);

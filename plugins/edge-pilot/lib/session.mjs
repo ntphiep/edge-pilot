@@ -309,15 +309,19 @@ export function killTree(pid, userDataDir) {
   }
 }
 
+// Remove a folder; on Windows exiting browser processes can still hold or even recreate files for a moment,
+// so retry until it stays gone.
 async function rmRetry(dir) {
-  for (let i = 0; i < 20; i++) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); return true; } catch { await sleep(300); }
+  for (let i = 0; i < 30; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch { /* busy, retry */ }
+    await sleep(i < 2 ? 700 : 400);
+    if (!fs.existsSync(dir)) return true;
   }
   return false;
 }
 
 function cleanupRecord(s) {
-  for (const f of [sessFile(s.name), tokensFile(s.name)]) fs.rmSync(f, { force: true });
+  for (const f of [sessFile(s.name), tokensFile(s.name), guardLog(s.name)]) fs.rmSync(f, { force: true });
 }
 
 export async function stop(s) {

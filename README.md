@@ -24,6 +24,8 @@ claude plugin marketplace add ntphiep/edge-pilot
 claude plugin install edge-pilot@edge-pilot
 ```
 
+With a read-only deploy key and an SSH host alias (as set up on the Windows machine), add the marketplace by its SSH URL instead: `claude plugin marketplace add git@github-edge-pilot:ntphiep/edge-pilot.git`. Update later with `claude plugin marketplace update edge-pilot` and `claude plugin update edge-pilot@edge-pilot`.
+
 Then, in a new Claude Code session: `edgectl doctor`.
 
 ## Quick start
