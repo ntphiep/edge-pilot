@@ -33,9 +33,16 @@ export function readSession(name) {
   try { return JSON.parse(fs.readFileSync(sessFile(name), 'utf8')); } catch { return null; }
 }
 
+// Write via a temp file and rename, so a parallel reader never sees half a file.
+export function writeAtomic(file, text) {
+  ensureDir(path.dirname(file));
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
 export function writeSession(s) {
-  ensureDir(SESS_DIR());
-  fs.writeFileSync(sessFile(s.name), JSON.stringify(s, null, 2), { mode: 0o600 });
+  writeAtomic(sessFile(s.name), JSON.stringify(s, null, 2));
 }
 
 export function listSessions() {
@@ -152,7 +159,11 @@ export async function start(name, o = {}) {
   name = slug(name || 'default');
   const existing = readSession(name);
   if (existing && (await alive(existing))) return { ...existing, reused: true };
-  if (existing) cleanupRecord(existing);
+  if (existing) { // a dead record: remove what it left behind
+    killTree(existing.pid, existing.userDataDir);
+    if (existing.ephemeral) await rmRetry(existing.userDataDir);
+    cleanupRecord(existing);
+  }
 
   const b = browserInfo(o.browser || 'edge');
   if (!b.exe) throw new PilotError('NO_BROWSER', `${b.name} not found; set EDGE_PILOT_BROWSER_EXE to its executable`);
@@ -181,7 +192,9 @@ export async function start(name, o = {}) {
       ].join('\n'));
     } else {
       userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
-      const r = cloneProfile({ sourceData: b.data, profileDir, targetData: userDataDir, include: o.include || [], full: o.full });
+      let r;
+      try { r = cloneProfile({ sourceData: b.data, profileDir, targetData: userDataDir, include: o.include || [], full: o.full }); }
+      catch (e) { fs.rmSync(userDataDir, { recursive: true, force: true }); throw e; }
       if (r.cookieLocked) {
         fs.rmSync(userDataDir, { recursive: true, force: true }); userDataDir = null;
         if (mode === 'auto' && linked) {
@@ -232,6 +245,7 @@ export async function start(name, o = {}) {
   for (let i = 0; i < 120 && !port; i++) { await sleep(250); port = readPort(userDataDir); }
   if (!port) {
     killTree(pid, userDataDir);
+    if (mode !== 'persist') await rmRetry(userDataDir);
     throw new PilotError('LAUNCH_FAILED', `${b.name} did not open a DevTools port within 30 s (user data dir ${userDataDir})`);
   }
   const s = {
@@ -258,26 +272,37 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-function pidsByUserDataDir(dir) {
+// Pids whose command line contains needle as a whole argument (followed by a space, a quote or the end).
+function pidsByArg(needle) {
   try {
+    let rows;
     if (IS_WIN) {
-      const esc = dir.replace(/'/g, "''");
-      const out = execFileSync('powershell', ['-NoProfile', '-Command',
-        `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--user-data-dir=${esc}*' } | ForEach-Object { $_.ProcessId }`],
-      { encoding: 'utf8' });
-      return out.split(/\s+/).filter(Boolean).map(Number);
+      const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'], { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 26 });
+      rows = out.split(/\r?\n/).map((l) => [l.slice(0, l.indexOf('\t')), l.slice(l.indexOf('\t') + 1)]);
+    } else {
+      const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 1 << 26 });
+      rows = out.split('\n').map((l) => { const t = l.trim(); const i = t.indexOf(' '); return [t.slice(0, i), t.slice(i + 1)]; });
     }
-    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
-    return out.split('\n').filter((l) => l.includes(`--user-data-dir=${dir}`)).map((l) => Number(l.trim().split(/\s+/)[0]));
+    return rows.filter(([, cmd]) => {
+      const i = (cmd || '').indexOf(needle);
+      return i >= 0 && /^($|[\s"])/.test(cmd.slice(i + needle.length));
+    }).map(([pid]) => Number(pid)).filter((pid) => pid && pid !== process.pid);
   } catch { return []; }
 }
 
+const pidsByUserDataDir = (dir) => pidsByArg(`--user-data-dir=${dir}`);
+export const guardPids = (name) => pidsByArg(`_guard ${name}`);
+
+// Kill the browser of a user data dir. The recorded pid is only trusted when its command line still names that
+// dir, so a pid reused by another program after a reboot is never touched.
 export function killTree(pid, userDataDir) {
-  const pids = new Set([pid, ...(userDataDir ? pidsByUserDataDir(userDataDir) : [])].filter(Boolean));
+  const pids = new Set(userDataDir ? pidsByUserDataDir(userDataDir) : []);
   for (const p of pids) {
     try {
-      if (IS_WIN) execFileSync('taskkill', ['/PID', String(p), '/T', '/F'], { stdio: 'ignore' });
-      else { try { process.kill(-p, 'SIGKILL'); } catch { process.kill(p, 'SIGKILL'); } }
+      if (IS_WIN) execFileSync('taskkill', ['/PID', String(p), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else if (p === pid) { try { process.kill(-p, 'SIGKILL'); } catch { process.kill(p, 'SIGKILL'); } }
+      else process.kill(p, 'SIGKILL');
     } catch { /* already gone */ }
   }
 }
@@ -294,7 +319,7 @@ function cleanupRecord(s) {
 }
 
 export async function stop(s) {
-  if (s.guardPid) { try { process.kill(s.guardPid); } catch { /* gone */ } }
+  for (const g of guardPids(s.name)) { try { process.kill(g); } catch { /* gone */ } }
   if (await alive(s)) {
     try { // graceful close flushes cookies of persistent profiles to disk
       const c = await CDP.connect(s.cdp);
@@ -315,7 +340,10 @@ export async function gc({ maxAgeMs = 3600_000 } = {}) {
   const out = { records: [], clones: [] };
   const owned = new Set();
   for (const s of listSessions()) {
-    if (await alive(s)) { owned.add(s.userDataDir); continue; }
+    let live = false;
+    for (let i = 0; i < 3 && !live; i++) { live = await alive(s); if (!live) await sleep(1000); }
+    if (live) { owned.add(s.userDataDir); continue; }
+    for (const g of guardPids(s.name)) { try { process.kill(g); } catch { /* gone */ } }
     killTree(s.pid, s.userDataDir);
     if (s.ephemeral) await rmRetry(s.userDataDir);
     cleanupRecord(s);

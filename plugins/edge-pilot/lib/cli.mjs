@@ -8,7 +8,7 @@ import { CDP, sleep } from './cdp.mjs';
 import { browserInfo, browserVersion, listProfiles, pilotHome, slug, IS_WIN } from './platform.mjs';
 import {
   start, stop, gc, pickSession, listSessions, alive, writeSession, readSession, tokensFile, guardLog,
-  importProfile, listPersistent, linkPersistent, PilotError,
+  importProfile, listPersistent, linkPersistent, writeAtomic, PilotError,
 } from './session.mjs';
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
@@ -72,7 +72,7 @@ async function getPage(c, s, opt) {
   }
   if (opt.tab !== undefined) {
     const k = String(opt.tab);
-    t = pages.find((p) => p.targetId.startsWith(k)) || (/^\d+$/.test(k) ? pages[Number(k)] : null) || pages.find((p) => p.url.includes(k));
+    t = (/^\d{1,3}$/.test(k) ? pages[Number(k)] : null) || pages.find((p) => p.targetId.startsWith(k.toUpperCase())) || pages.find((p) => p.url.includes(k));
     if (!t) throw new PilotError('NO_TAB', `no tab matches "${k}"; run: edgectl tabs`);
   }
   t ||= pages.find((p) => p.targetId === s.tab) || pages[0];
@@ -92,8 +92,10 @@ function loadTokens(name) {
   try { return JSON.parse(fs.readFileSync(tokensFile(name), 'utf8')); } catch { return {}; }
 }
 
-function saveTokens(name, t) {
-  fs.writeFileSync(tokensFile(name), JSON.stringify(t, null, 2), { mode: 0o600 });
+function saveTokens(name, key, value) {
+  const t = loadTokens(name); // reload: another edgectl may have saved a token meanwhile
+  t[key] = value;
+  writeAtomic(tokensFile(name), JSON.stringify(t, null, 2));
 }
 
 function headerList(list = []) {
@@ -103,6 +105,15 @@ function headerList(list = []) {
     if (i > 0) h[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
   return h;
+}
+
+// Hide values of password, secret and token fields in form or JSON request bodies printed by `net`.
+const SECRET_KEY = '(?:pass(?:word|wd)?|secret|token|client_secret|refresh_token|access_token|otp|code_verifier)';
+function redact(body) {
+  if (!body) return body;
+  return body
+    .replace(new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"[^"]*"`, 'gi'), '$1"***"')
+    .replace(new RegExp(`((?:^|&)${SECRET_KEY}=)[^&]*`, 'gi'), '$1***');
 }
 
 const cmds = {};
@@ -157,6 +168,9 @@ cmds.profiles = async (pos, opt) => {
 };
 
 cmds.start = async (pos, opt) => {
+  for (const a of opt.allow || []) {
+    try { new RegExp(a); } catch (e) { throw new PilotError('USAGE', `--allow ${a}: ${e.message}`); }
+  }
   const s = await start(pos[0] || opt.session || 'default', {
     profile: opt.profile, mode: opt.mode, persist: opt.persist, headed: opt.headed, url: opt.url,
     include: (opt.include || []).flatMap((x) => x.split(',')), full: opt.full, browser: opt.browser,
@@ -168,9 +182,14 @@ cmds.start = async (pos, opt) => {
       { detached: true, stdio: 'ignore', windowsHide: true });
     g.unref();
     s.guardPid = g.pid;
-    for (let i = 0; i < 40; i++) {
+    let armed = false;
+    for (let i = 0; i < 60 && !armed; i++) {
       await sleep(250);
-      if (fs.existsSync(guardLog(s.name)) && fs.readFileSync(guardLog(s.name), 'utf8').includes('"armed"')) break;
+      armed = fs.existsSync(guardLog(s.name)) && fs.readFileSync(guardLog(s.name), 'utf8').includes('"armed"');
+    }
+    if (!armed) {
+      await stop(s);
+      throw new PilotError('GUARD_FAILED', `the read-only guard did not start within 15 s; session ${s.name} was stopped`);
     }
     writeSession(s);
   }
@@ -292,6 +311,10 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
   let r = opt.via === 'node' ? { status: 0, error: 'skipped' } : await p.call(FETCH_JS, url, init, !!opt.out);
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase());
   if (r.status === 0 && s.readonly && unsafe) throw new PilotError('READONLY', `${init.method} ${url} failed inside a read-only session (the guard blocks it; add --allow at start to permit)`);
+  if (r.status === 0 && unsafe && opt.via !== 'node') {
+    // never resend a request that may have reached the server
+    throw new PilotError('FETCH_FAILED', `${init.method} ${url} failed in the page (${r.error}); not retried because it is not idempotent. Use --via node to send it from Node instead`);
+  }
   if (r.status === 0 && opt.via !== 'page') {
     // Blocked by CORS or the network inside the page: first try the origin the app redirected to,
     // then send the request from Node with the session cookies and headers (no CORS outside a page).
@@ -391,8 +414,7 @@ cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
   const k = key || new URL(found.url).host;
   const auth = found.headers.authorization || Object.values(found.headers)[0];
   const jwt = jwtInfo(auth);
-  store[k] = { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp };
-  saveTokens(s.name, store);
+  saveTokens(s.name, k, { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp });
   out({ key: k, url: found.url, jwt, headers: Object.fromEntries(Object.entries(found.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name) });
 });
 
@@ -412,7 +434,7 @@ cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
   net.on((m, e, sid) => {
     if (m === 'Network.requestWillBeSent') {
       if (re && !re.test(e.request.url)) return;
-      reqs.set(e.requestId, { method: e.request.method, url: e.request.url, type: e.type, postData: e.request.postData?.slice(0, 2000) });
+      reqs.set(e.requestId, { method: e.request.method, url: e.request.url, type: e.type, postData: redact(e.request.postData?.slice(0, 2000)) });
     } else if (m === 'Network.responseReceived') {
       const r = reqs.get(e.requestId); if (!r) return;
       Object.assign(r, { status: e.response.status, mime: e.response.mimeType });
@@ -422,7 +444,7 @@ cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
       if (opt.bodies && /json|text|xml|javascript/.test(r.mime || '') && (opt['bodies-all'] || ['XHR', 'Fetch'].includes(r.type))) {
         const file = path.join(opt.bodies, `${String(++n).padStart(3, '0')}-${slug(new URL(r.url).host + new URL(r.url).pathname).slice(0, 80)}.txt`);
         pendingBodies.push(c.send('Network.getResponseBody', { requestId: e.requestId }, sid)
-          .then((b) => { fs.writeFileSync(file, b.base64Encoded ? Buffer.from(b.body, 'base64') : b.body); r.body = file; })
+          .then((b) => { fs.writeFileSync(file, b.base64Encoded ? Buffer.from(b.body, 'base64') : b.body, { mode: 0o600 }); r.body = file; })
           .catch(() => {}).then(() => out(JSON.stringify(r))));
       } else out(JSON.stringify(r));
     } else if (m === 'Network.loadingFailed') {
@@ -474,7 +496,10 @@ cmds.cookies = (pos, opt) => withSession(opt, async (s, c) => {
   } else {
     cookies = (await c.send('Storage.getCookies')).cookies;
   }
-  if (opt.domain) cookies = cookies.filter((k) => k.domain.replace(/^\./, '').endsWith(opt.domain.replace(/^\./, '')));
+  if (opt.domain) {
+    const d = opt.domain.replace(/^\./, '');
+    cookies = cookies.filter((k) => { const cd = k.domain.replace(/^\./, ''); return cd === d || cd.endsWith(`.${d}`); });
+  }
   const fmt = opt.format || 'json';
   if (fmt === 'header') out(cookies.map((k) => `${k.name}=${k.value}`).join('; '));
   else if (fmt === 'netscape') {

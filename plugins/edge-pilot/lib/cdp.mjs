@@ -67,11 +67,14 @@ export class CDP {
   waitFor(method, { sessionId, pred = () => true, timeoutMs = 30000 } = {}) {
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => { off(); reject(new Error(`timeout waiting for ${method}`)); }, timeoutMs);
-      const off = this.on((m, p, s) => {
+      const onClose = () => { clearTimeout(t); off(); reject(new Error(`CDP connection closed while waiting for ${method}`)); };
+      this.ws.addEventListener('close', onClose, { once: true });
+      const off0 = this.on((m, p, s) => {
         if (m === method && (!sessionId || s === sessionId) && pred(p)) {
           clearTimeout(t); off(); resolve(p);
         }
       });
+      const off = () => { off0(); this.ws.removeEventListener('close', onClose); };
     });
   }
 
