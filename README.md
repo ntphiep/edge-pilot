@@ -1,0 +1,60 @@
+# edge-pilot
+
+Claude Code plugin that lets Claude drive Microsoft Edge (or Chrome) with your real logins, on Windows, Linux and macOS. It ships:
+
+- `edgectl`, a dependency-free Node CLI (on the Bash tool's PATH while the plugin is enabled): sessions on a clone of a real profile or on a persistent automation profile, token capture, in-page `fetch`, network recording, screenshots, PDF, downloads, cookies, and a read-only guard;
+- the `edge-pilot:browser` skill, which tells Claude when to use which method, the safety rules, and recipes for Outlook, Teams, SharePoint/OneDrive, Jira/Confluence, Power BI, WhatsApp Web and Power Automate.
+
+UI work (snapshot, click, fill) goes through [agent-browser](https://www.npmjs.com/package/agent-browser) attached to the same browser via `edgectl ab ...`.
+
+## Requirements
+
+| | |
+|---|---|
+| Node.js | 22 or newer (`edgectl` uses the built-in WebSocket) |
+| Browser | Microsoft Edge (default) or Google Chrome |
+| Optional | `npm i -g agent-browser` for `edgectl ab` |
+
+## Install
+
+The repository is private, so the machine needs git access to it (HTTPS credentials or an SSH key for `github.com/ntphiep/edge-pilot`).
+
+```bash
+claude plugin marketplace add ntphiep/edge-pilot
+claude plugin install edge-pilot@edge-pilot
+```
+
+Then, in a new Claude Code session: `edgectl doctor`.
+
+## Quick start
+
+```bash
+edgectl profiles                                   # real profiles and their accounts
+edgectl start work --profile you@company.com       # headless session with that profile's logins
+edgectl token --url https://outlook.office.com/mail/ --match 'outlook\.(office\.com|cloud\.microsoft)/.*(/api/|service\.svc)' --save outlook
+edgectl fetch 'https://outlook.office.com/api/v2.0/me/mailfolders?$top=5' --token outlook
+edgectl ab snapshot -i
+edgectl stop work
+```
+
+### Windows: one-time login
+
+Edge on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Create a persistent automation profile once per account:
+
+```powershell
+edgectl login work --for "Profile 1" --url https://outlook.office.com/mail/
+# log in inside the window (MFA, "stay signed in"), then
+edgectl stop work
+```
+
+From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactly as on Linux.
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `.claude-plugin/marketplace.json` | Marketplace with one plugin |
+| `plugins/edge-pilot/bin/edgectl` | CLI entry (`edgectl.cmd` for cmd and PowerShell) |
+| `plugins/edge-pilot/lib/` | CDP client, sessions, read-only guard, commands |
+| `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |
+| `tests/smoke.mjs` | End-to-end test against a local site: `node tests/smoke.mjs` |

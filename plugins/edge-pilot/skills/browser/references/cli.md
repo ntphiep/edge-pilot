@@ -1,0 +1,86 @@
+# edgectl command reference
+
+All commands print JSON on stdout (except `fetch`, which prints the response body, and `ab`, which prints agent-browser output). Errors print `{"error": "...", "code": "..."}` on stderr and exit 1. `-s NAME` (or `--session NAME`) picks the session; without it the only running session is used.
+
+## Sessions
+
+| Command | What it does |
+|---|---|
+| `doctor` | Browser paths and versions, real profiles, agent-browser version, sessions, persistent profiles |
+| `profiles [--browser chrome]` | Real profiles: `dir` ("Default", "Profile 1"), display `name`, signed-in `account` |
+| `start [NAME] [options]` | Launch a session (see below). Re-running with the name of a live session returns it (`"reused": true`) |
+| `ls` | Sessions with `alive`, mode, profile, CDP URL |
+| `stop [NAME] \| --all` | Close the browser gracefully (flushes cookies of persistent profiles), kill leftovers, delete clone folders |
+| `gc` | Remove records of dead sessions and clone folders older than 1 hour that no live session owns |
+| `cdp [NAME]` | CDP HTTP URL, port, WebSocket URL, and the connect line for Playwright and agent-browser |
+| `login NAME [--for PROFILE] [--url URL]` | Open a headed window on the persistent profile NAME so the user can log in. `--for` links it to a real profile, so `start --profile PROFILE` picks it (Windows) |
+| `import NAME --profile PROFILE [--full]` | Copy a real profile into persistent profile NAME (the browser must be closed; on Windows cookies do not carry over) |
+| `persist` | Persistent profiles and what they are linked to |
+
+`start` options:
+
+| Option | Meaning |
+|---|---|
+| `--profile P` | Real profile by dir, account email or display name (partial match allowed when unique). Default: `Default` |
+| `--mode auto\|clone\|persist\|fresh` | `auto` (default): clone, or the linked persistent profile where cloning cannot carry cookies (Windows) |
+| `--persist NAME` | Use persistent profile NAME (`~/.edge-pilot/profiles/NAME`) |
+| `--headed` | Show the window (login, debugging). Default headless |
+| `--readonly [--allow RE]...` | Start the guard that fails non-GET requests except URLs matching an `--allow` regex. Log: `~/.edge-pilot/sessions/NAME.guard.log` |
+| `--url URL` | First page |
+| `--include ENTRY` | Extra profile entries to clone, comma separated or repeated (`IndexedDB`, `"Service Worker"`) |
+| `--full` | Clone the whole profile except caches, history and extensions |
+| `--browser edge\|chrome` | Default edge |
+| `--port N` | Fixed DevTools port (default: a free one) |
+| `--arg FLAG` | Extra browser flag, repeatable |
+| `--ua STRING\|keep` | User agent. Headless default: the desktop UA of the installed version |
+| `--window-size W,H` | Window size |
+
+Environment: `EDGE_PILOT_HOME` (default `~/.edge-pilot`), `EDGE_PILOT_BROWSER_EXE`, `EDGE_PILOT_USER_DATA`.
+
+## Tabs and pages
+
+Commands act on the session's current tab: the last tab edgectl or `ab` used. `--tab T` picks another (id prefix from `tabs`, index, or URL substring); `--new` opens a new tab and makes it current.
+
+| Command | What it does |
+|---|---|
+| `tabs` | `[{i, id, current, title, url}]` |
+| `open URL [--new] [--wait load\|domcontentloaded\|none\|MS]` | Navigate; prints final url and title |
+| `close-tab [--tab T]` | Close a tab |
+| `eval JS\|@file.js\|- [--url URL] [--timeout S]` | Evaluate in the page (promises awaited), print the JSON value |
+| `shot FILE [--url U] [--full] [--selector CSS] [--width W --height H]` | PNG or JPEG (by extension) |
+| `pdf FILE [--url U]` | Print to PDF (headless only) |
+| `cookies [--domain D] [--url U] [--format json\|netscape\|header]` | Cookies of the session; `header` gives a `Cookie:` value for `--url` |
+| `download --url U \| --click CSS [--dir D] [--timeout S]` | Wait for the browser download and print its path |
+
+## API work
+
+```bash
+# 1. capture the header the app sends to its API
+edgectl token --url https://teams.cloud.microsoft/ --match '/api/chatsvc/' \
+  --keep-header clientinfo --save teams
+# 2. call the API with that header, from inside the app's tab
+edgectl fetch 'https://teams.cloud.microsoft/api/chatsvc/apac/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=50' --token teams
+```
+
+| Command | What it does |
+|---|---|
+| `token --match RE [--url PAGE] [--header H]... [--keep-header H]... [--save KEY] [--reuse] [--timeout S] [--print] [--new]` | Listen on the tab (after opening `--url`) for the first request whose URL matches RE and carries every `--header` (default `authorization`). Saves the headers under KEY (default: the request host) in `~/.edge-pilot/sessions/NAME.tokens.json` (mode 600) and prints them masked with the decoded JWT `aud`, `scp`, `exp`, `upn`. `--keep-header` stores extra headers of the same request when present. `--reuse` returns the saved token while it has more than 2 minutes left |
+| `tokens [--print]` | Saved tokens of the session |
+| `fetch URL [-X METHOD] [-H "K: V"]... [-d DATA\|@file\|-] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers] [--via page\|node]` | HTTP request with the session's cookies. Default method GET, or POST with `-d`. Body on stdout, `HTTP <status>` on stderr (`--headers` prints status and response headers as JSON on stderr). `-o FILE` saves binary content and prints `{status, contentType, bytes, out}`. Exit 1 when the status is 400 or more |
+| `net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--bodies-all]` | Record requests for N seconds (default 15): one JSON line each with method, url, type, status, mime, postData. `--bodies DIR` saves XHR/fetch text bodies |
+
+How `fetch` reaches the server: inside a tab whose origin matches the URL (opening one when needed, so cookies and CORS behave like the app); when the page cannot reach it (CORS), it retries on the origin the app redirected to, then sends the request from Node with the session cookies. In a `--readonly` session a non-GET request never falls back to Node.
+
+## agent-browser on the session
+
+`edgectl ab <agent-browser args>` runs agent-browser against the session's browser (`--cdp <port>`, one agent-browser daemon per session launch). Before the command, agent-browser is switched to edgectl's current tab; after it, edgectl follows the tab agent-browser left active.
+
+```bash
+edgectl ab snapshot -i            # accessibility tree with @eN refs
+edgectl ab click @e3
+edgectl ab fill @e5 "text"
+edgectl ab wait --load networkidle
+edgectl ab get text @e7
+```
+
+agent-browser must be installed (`npm i -g agent-browser`); `edgectl doctor` shows its version.

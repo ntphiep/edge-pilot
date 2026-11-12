@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+// Entry point of edgectl. Needs Node 22 or newer (built-in WebSocket).
+const path = require('path');
+const { pathToFileURL } = require('url');
+const major = Number(process.versions.node.split('.')[0]);
+if (major < 22) {
+  console.error(`edgectl needs Node 22 or newer, found ${process.version}`);
+  process.exit(1);
+}
+import(pathToFileURL(path.join(__dirname, '..', 'lib', 'cli.mjs')).href).then((m) => m.main(process.argv.slice(2)));

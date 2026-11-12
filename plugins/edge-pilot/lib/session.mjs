@@ -1,0 +1,355 @@
+// Named browser sessions: launch a CDP-enabled browser on a clone of a real profile, on a persistent
+// automation profile, or on a fresh profile; record it under ~/.edge-pilot/sessions; stop and clean up.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { browserInfo, browserVersion, resolveProfile, pilotHome, slug, IS_WIN, IS_MAC } from './platform.mjs';
+import { CDP, httpJson, sleep } from './cdp.mjs';
+
+const SESS_DIR = () => path.join(pilotHome(), 'sessions');
+const PROFILES_DIR = () => path.join(pilotHome(), 'profiles');
+const CLONE_PREFIX = 'edge-pilot-clone-';
+
+// Profile entries copied in clone mode. Enough for cookie and token based logins of most web apps.
+export const CLONE_BASE = ['Cookies', 'Cookies-journal', 'Network', 'Preferences', 'Secure Preferences', 'Local Storage', 'Session Storage'];
+// Entries skipped by --full (caches and large derived data).
+const FULL_SKIP = new Set(['Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache',
+  'ShaderCache', 'optimization_guide_hint_cache_store', 'optimization_guide_model_store', 'blob_storage', 'Extensions',
+  'Download Service', 'BrowsingTopicsSiteData', 'History', 'History-journal', 'Visited Links', 'Top Sites', 'Favicons']);
+const SKIP_NAMES = new Set(['LOCK', 'lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']);
+
+export class PilotError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+function ensureDir(d) { fs.mkdirSync(d, { recursive: true }); return d; }
+function sessFile(name) { return path.join(SESS_DIR(), `${slug(name)}.json`); }
+export function tokensFile(name) { return path.join(SESS_DIR(), `${slug(name)}.tokens.json`); }
+export function guardLog(name) { return path.join(SESS_DIR(), `${slug(name)}.guard.log`); }
+export function persistDir(name) { return path.join(PROFILES_DIR(), slug(name)); }
+
+export function readSession(name) {
+  try { return JSON.parse(fs.readFileSync(sessFile(name), 'utf8')); } catch { return null; }
+}
+
+export function writeSession(s) {
+  ensureDir(SESS_DIR());
+  fs.writeFileSync(sessFile(s.name), JSON.stringify(s, null, 2), { mode: 0o600 });
+}
+
+export function listSessions() {
+  if (!fs.existsSync(SESS_DIR())) return [];
+  return fs.readdirSync(SESS_DIR()).filter((f) => f.endsWith('.json') && !f.endsWith('.tokens.json'))
+    .map((f) => { try { return JSON.parse(fs.readFileSync(path.join(SESS_DIR(), f), 'utf8')); } catch { return null; } })
+    .filter(Boolean);
+}
+
+export async function alive(s) {
+  if (!s?.cdp) return false;
+  try { await httpJson(`${s.cdp}/json/version`, 1500); return true; } catch { return false; }
+}
+
+// Session to act on: the named one, else the only live one.
+export async function pickSession(name) {
+  if (name) {
+    const s = readSession(name);
+    if (!s) throw new PilotError('NO_SESSION', `no session "${name}"; start one with: edgectl start ${name} --profile <profile>`);
+    if (!(await alive(s))) throw new PilotError('DEAD_SESSION', `session "${name}" is not running; run: edgectl gc && edgectl start ${name} ...`);
+    return s;
+  }
+  const live = [];
+  for (const s of listSessions()) if (await alive(s)) live.push(s);
+  if (live.length === 1) return live[0];
+  if (!live.length) throw new PilotError('NO_SESSION', 'no running session; start one with: edgectl start <name> --profile <profile>');
+  throw new PilotError('AMBIGUOUS', `several sessions running (${live.map((s) => s.name).join(', ')}); pass -s <name>`);
+}
+
+function copyEntry(src, dst, problems) {
+  const st = fs.statSync(src, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.isDirectory()) {
+    ensureDir(dst);
+    for (const e of fs.readdirSync(src)) {
+      if (SKIP_NAMES.has(e)) continue;
+      copyEntry(path.join(src, e), path.join(dst, e), problems);
+    }
+    return;
+  }
+  try {
+    fs.copyFileSync(src, dst);
+  } catch (e) {
+    if (e.code === 'ENOENT') return; // removed by the running browser during the copy (leveldb compaction)
+    problems.push({ file: src, code: e.code, message: e.message });
+  }
+}
+
+// Copy the login state of one real profile into a new user data dir.
+export function cloneProfile({ sourceData, profileDir, targetData, include = [], full = false, targetProfileDir = profileDir }) {
+  const problems = [];
+  ensureDir(path.join(targetData, targetProfileDir));
+  copyEntry(path.join(sourceData, 'Local State'), path.join(targetData, 'Local State'), problems);
+  const src = path.join(sourceData, profileDir);
+  const entries = full
+    ? fs.readdirSync(src).filter((e) => !FULL_SKIP.has(e) && !SKIP_NAMES.has(e))
+    : [...CLONE_BASE, ...include];
+  for (const e of entries) copyEntry(path.join(src, e), path.join(targetData, targetProfileDir, e), problems);
+  const cookieLocked = problems.filter((p) => /[\\/]Cookies(-journal)?$/.test(p.file));
+  return { problems, cookieLocked: cookieLocked.length > 0 };
+}
+
+// Windows Chromium 127+ keeps an app-bound key in Local State; cookies under it only open in the original user data dir.
+export function appBoundEncryption(dataDir) {
+  if (!IS_WIN) return false;
+  try { return !!JSON.parse(fs.readFileSync(path.join(dataDir, 'Local State'), 'utf8')).os_crypt?.app_bound_encrypted_key; } catch { return false; }
+}
+
+// The persistent profile created with "edgectl login NAME --for <profile>" for this real profile.
+export function persistentFor(browser, profile) {
+  return listPersistent().find((p) => p.for && (p.for.browser || 'edge') === browser
+    && (p.for.account ? p.for.account === profile.account : p.for.dir === profile.dir));
+}
+
+export function linkPersistent(name, browser, profile) {
+  const dir = ensureDir(persistDir(name));
+  const metaFile = path.join(dir, 'edge-pilot.json');
+  let meta = {};
+  try { meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { /* new */ }
+  meta.for = { browser, dir: profile.dir, name: profile.name, account: profile.account };
+  meta.linkedAt = new Date().toISOString();
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+}
+
+function readPort(userDataDir) {
+  try {
+    const line = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0];
+    return Number(line) || null;
+  } catch { return null; }
+}
+
+function winQuote(a) {
+  return /[\s"]/.test(a) ? `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"` : a;
+}
+
+function launch(exe, args, { headed } = {}) {
+  if (IS_WIN && !headed) {
+    // Created through WMI so the browser leaves the job object of the caller (OpenSSH, a terminal or an agent
+    // runner kill their job on exit); it lives until "edgectl stop".
+    const cmdLine = [exe, ...args].map(winQuote).join(' ').replace(/'/g, "''");
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+      `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine}' }; "$($r.ReturnValue) $($r.ProcessId)"`],
+    { encoding: 'utf8', windowsHide: true }).trim().split(/\s+/);
+    if (out[0] !== '0') throw new PilotError('LAUNCH_FAILED', `Win32_Process.Create returned ${out[0]}`);
+    return Number(out[1]);
+  }
+  const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: true });
+  child.on('error', () => {});
+  child.unref();
+  return child.pid;
+}
+
+export async function start(name, o = {}) {
+  name = slug(name || 'default');
+  const existing = readSession(name);
+  if (existing && (await alive(existing))) return { ...existing, reused: true };
+  if (existing) cleanupRecord(existing);
+
+  const b = browserInfo(o.browser || 'edge');
+  if (!b.exe) throw new PilotError('NO_BROWSER', `${b.name} not found; set EDGE_PILOT_BROWSER_EXE to its executable`);
+
+  let mode = o.mode || 'auto';
+  let userDataDir; let profileDir = 'Default'; let profile = null; const warnings = [];
+
+  if (o.persist) mode = 'persist';
+  if (mode === 'auto' || mode === 'clone') {
+    profile = resolveProfile(b.data, o.profile);
+    if (!profile) throw new PilotError('NO_PROFILE', `no profile in ${b.data}; use --mode fresh or --persist <name>`);
+    profileDir = profile.dir;
+    const linked = persistentFor(b.name, profile);
+    const abe = appBoundEncryption(b.data);
+    if (mode === 'auto' && linked && abe) {
+      mode = 'persist'; o.persist = linked.name;
+      warnings.push(`using persistent profile "${linked.name}" linked to "${profile.dir}" (Windows app-bound cookies cannot be cloned)`);
+    } else if (mode === 'auto' && abe) {
+      throw new PilotError('APP_BOUND', [
+        `${b.name} on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out.`,
+        'One-time setup of a persistent automation profile linked to this profile:',
+        `  edgectl login ${slug(profile.name || profile.dir)} --for "${profile.dir}" --url <site to log in to>`,
+        `  (log in inside the window, MFA included, then: edgectl stop ${slug(profile.name || profile.dir)})`,
+        `After that, "edgectl start ${name} --profile \"${profile.dir}\"" opens that persistent profile automatically.`,
+        'Use --mode clone to copy anyway (local storage only), or --mode fresh for an empty profile.',
+      ].join('\n'));
+    } else {
+      userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
+      const r = cloneProfile({ sourceData: b.data, profileDir, targetData: userDataDir, include: o.include || [], full: o.full });
+      if (r.cookieLocked) {
+        fs.rmSync(userDataDir, { recursive: true, force: true }); userDataDir = null;
+        if (mode === 'auto' && linked) {
+          mode = 'persist'; o.persist = linked.name;
+          warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; using linked persistent profile "${linked.name}"`);
+        } else {
+          throw new PilotError('SOURCE_LOCKED', [
+            `the running ${b.name} locks the cookie database of profile "${profile.dir}".`,
+            `Close every ${b.name} window and retry, or set up a persistent profile once:`,
+            `  edgectl login ${slug(profile.name || profile.dir)} --for "${profile.dir}" --url <site>`,
+          ].join('\n'));
+        }
+      } else {
+        mode = 'clone';
+        if (abe) warnings.push('app-bound encryption: cloned cookies are unreadable on Windows; only local storage carries over');
+        for (const p of r.problems) warnings.push(`not copied: ${p.file} (${p.code})`);
+      }
+    }
+  }
+  if (mode === 'persist') {
+    userDataDir = ensureDir(persistDir(o.persist || o.profile || name));
+    profileDir = 'Default';
+    const user = listSessions().find((s) => s.userDataDir === userDataDir && s.name !== name);
+    if (user && (await alive(user))) {
+      throw new PilotError('PROFILE_BUSY', `persistent profile ${userDataDir} is already open in session "${user.name}"; reuse it with -s ${user.name}`);
+    }
+  }
+  if (mode === 'fresh') {
+    userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
+  }
+  if (!userDataDir) throw new PilotError('BAD_MODE', `unknown mode "${mode}" (auto, clone, persist, fresh)`);
+
+  fs.rmSync(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
+  const args = [
+    `--user-data-dir=${userDataDir}`, `--profile-directory=${profileDir}`,
+    `--remote-debugging-port=${o.port || 0}`, '--remote-allow-origins=*',
+    '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen',
+  ];
+  if (!o.headed) args.push('--headless=new');
+  const ua = o.ua === 'keep' ? null : (o.ua || (!o.headed && desktopUA(b)));
+  if (ua) args.push(`--user-agent=${ua}`); // headless announces "HeadlessChrome", which some sites refuse
+  if (o.windowSize) args.push(`--window-size=${o.windowSize}`);
+  for (const a of o.args || []) args.push(a);
+  args.push(o.url || 'about:blank');
+  const pid = launch(b.exe, args, { headed: o.headed });
+
+  let port = null;
+  for (let i = 0; i < 120 && !port; i++) { await sleep(250); port = readPort(userDataDir); }
+  if (!port) {
+    killTree(pid, userDataDir);
+    throw new PilotError('LAUNCH_FAILED', `${b.name} did not open a DevTools port within 30 s (user data dir ${userDataDir})`);
+  }
+  const s = {
+    name, browser: b.name, mode, headed: !!o.headed, readonly: !!o.readonly,
+    profile: profile ? { dir: profile.dir, name: profile.name, account: profile.account } : { dir: profileDir, persist: mode === 'persist' ? userDataDir : undefined },
+    userDataDir, ephemeral: mode === 'clone' || mode === 'fresh', pid, port,
+    cdp: `http://127.0.0.1:${port}`, startedAt: new Date().toISOString(), warnings,
+  };
+  for (let i = 0; i < 40 && !(await alive(s)); i++) await sleep(250);
+  writeSession(s);
+  return s;
+}
+
+// The user agent the same browser sends with a window, built from the installed version.
+function desktopUA(b) {
+  const major = /(\d+)\.\d+\.\d+/.exec(browserVersion(b.exe) || '')?.[1];
+  if (!major) return null;
+  const osPart = IS_WIN ? 'Windows NT 10.0; Win64; x64' : IS_MAC ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
+  const base = `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  return b.name === 'edge' ? `${base} Edg/${major}.0.0.0` : base;
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function pidsByUserDataDir(dir) {
+  try {
+    if (IS_WIN) {
+      const esc = dir.replace(/'/g, "''");
+      const out = execFileSync('powershell', ['-NoProfile', '-Command',
+        `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--user-data-dir=${esc}*' } | ForEach-Object { $_.ProcessId }`],
+      { encoding: 'utf8' });
+      return out.split(/\s+/).filter(Boolean).map(Number);
+    }
+    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+    return out.split('\n').filter((l) => l.includes(`--user-data-dir=${dir}`)).map((l) => Number(l.trim().split(/\s+/)[0]));
+  } catch { return []; }
+}
+
+export function killTree(pid, userDataDir) {
+  const pids = new Set([pid, ...(userDataDir ? pidsByUserDataDir(userDataDir) : [])].filter(Boolean));
+  for (const p of pids) {
+    try {
+      if (IS_WIN) execFileSync('taskkill', ['/PID', String(p), '/T', '/F'], { stdio: 'ignore' });
+      else { try { process.kill(-p, 'SIGKILL'); } catch { process.kill(p, 'SIGKILL'); } }
+    } catch { /* already gone */ }
+  }
+}
+
+async function rmRetry(dir) {
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return true; } catch { await sleep(300); }
+  }
+  return false;
+}
+
+function cleanupRecord(s) {
+  for (const f of [sessFile(s.name), tokensFile(s.name)]) fs.rmSync(f, { force: true });
+}
+
+export async function stop(s) {
+  if (s.guardPid) { try { process.kill(s.guardPid); } catch { /* gone */ } }
+  if (await alive(s)) {
+    try { // graceful close flushes cookies of persistent profiles to disk
+      const c = await CDP.connect(s.cdp);
+      await c.send('Browser.close').catch(() => {});
+      c.close();
+    } catch { /* fall through to kill */ }
+  }
+  for (let i = 0; i < 25 && (pidAlive(s.pid) || (await alive(s))); i++) await sleep(200);
+  killTree(s.pid, s.userDataDir);
+  let removed = null;
+  if (s.ephemeral && path.basename(s.userDataDir).startsWith(CLONE_PREFIX)) removed = await rmRetry(s.userDataDir);
+  cleanupRecord(s);
+  return { name: s.name, stopped: true, removedClone: removed };
+}
+
+// Remove records of dead sessions and clone folders that no live session owns.
+export async function gc({ maxAgeMs = 3600_000 } = {}) {
+  const out = { records: [], clones: [] };
+  const owned = new Set();
+  for (const s of listSessions()) {
+    if (await alive(s)) { owned.add(s.userDataDir); continue; }
+    killTree(s.pid, s.userDataDir);
+    if (s.ephemeral) await rmRetry(s.userDataDir);
+    cleanupRecord(s);
+    out.records.push(s.name);
+  }
+  for (const d of fs.readdirSync(os.tmpdir())) {
+    if (!d.startsWith(CLONE_PREFIX)) continue;
+    const p = path.join(os.tmpdir(), d);
+    if (owned.has(p)) continue;
+    const st = fs.statSync(p, { throwIfNoEntry: false });
+    if (!st || Date.now() - st.mtimeMs < maxAgeMs || pidsByUserDataDir(p).length) continue;
+    if (await rmRetry(p)) out.clones.push(p);
+  }
+  return out;
+}
+
+export function listPersistent() {
+  if (!fs.existsSync(PROFILES_DIR())) return [];
+  return fs.readdirSync(PROFILES_DIR()).map((d) => {
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(path.join(PROFILES_DIR(), d, 'edge-pilot.json'), 'utf8')); } catch { /* none */ }
+    return { name: d, dir: path.join(PROFILES_DIR(), d), ...meta };
+  });
+}
+
+// Seed a persistent profile from a real profile (the browser must not lock the cookie file).
+export function importProfile(name, { browser = 'edge', profile, full = false, include = [] } = {}) {
+  const b = browserInfo(browser);
+  const p = resolveProfile(b.data, profile);
+  const target = persistDir(name);
+  const r = cloneProfile({ sourceData: b.data, profileDir: p.dir, targetData: target, targetProfileDir: 'Default', include, full });
+  if (r.cookieLocked) {
+    throw new PilotError('SOURCE_LOCKED', `the running ${b.name} locks the cookies of "${p.dir}"; close every ${b.name} window and retry, or use: edgectl login ${name}`);
+  }
+  fs.writeFileSync(path.join(target, 'edge-pilot.json'), JSON.stringify({ importedFrom: p, importedAt: new Date().toISOString() }, null, 2));
+  return { name, dir: target, from: p, problems: r.problems };
+}

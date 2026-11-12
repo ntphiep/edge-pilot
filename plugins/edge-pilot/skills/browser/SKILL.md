@@ -1,0 +1,49 @@
+---
+name: browser
+description: Drive Microsoft Edge (or Chrome) with the user's real logins through the edgectl CLI. Use for any web task that needs a signed-in account or a real browser - reading Outlook mail, Teams chats, SharePoint/OneDrive files, Jira, Confluence, Power BI, WhatsApp Web or any internal web app; calling a web app's own API with its captured token; discovering which API a page uses; screenshots, PDFs, downloads; clicking and filling forms. Works on Windows, Linux and macOS.
+---
+
+# edgectl: the user's browser, scriptable
+
+`edgectl` (on PATH while this plugin is enabled; Node 22+) launches a CDP-enabled Edge on the user's login state and drives it. Every command prints JSON. Run `edgectl help` for the full list, and read `references/cli.md` before using a command for the first time.
+
+## Pick the method by the task
+
+| Task | Method |
+|---|---|
+| Data from a signed-in web app (mail, chats, tickets, files, reports) | Capture the app's token once (`edgectl token`), then call its API (`edgectl fetch`). Fast, no UI side effects. Recipes per system: `references/recipes/` |
+| Unknown app: which API does it call? | `edgectl net --url <page> --bodies <dir>` records every XHR/fetch with status and JSON bodies |
+| Click, type, read what is on screen | `edgectl ab snapshot -i`, then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |
+| Long or repeated flow | A script that connects to `edgectl cdp` (Playwright `connect_over_cdp`) - see `references/sessions.md` |
+| Visual proof | `edgectl shot file.png --full`, `edgectl shot file.png --selector "#main"`, `edgectl pdf file.pdf` |
+
+## Start, work, stop
+
+```bash
+edgectl profiles                                  # real profiles and their signed-in account
+edgectl start work --profile user@company.com     # clone that profile into a headless session
+edgectl token --url https://outlook.office.com/mail/ --match 'outlook\.(office\.com|cloud\.microsoft)/.*(/api/|service\.svc)' --save outlook
+edgectl fetch 'https://outlook.office.com/api/v2.0/me/mailfolders?$top=10' --token outlook
+edgectl stop work                                 # always stop: clones hold cookies
+```
+
+- `-s NAME` picks a session; without it the only running session is used. Several sessions can run at once.
+- Session modes: `clone` (copy of a real profile, default on Linux and macOS), `persist` (a dedicated profile the user logs in to once with `edgectl login`), `fresh` (empty). Details: `references/sessions.md`.
+- **Windows**: Edge encrypts cookies with app-bound encryption, so a clone starts logged out and `start` fails with `APP_BOUND`. The fix is a one-time `edgectl login <name> --for "<profile dir>" --url <site>`: the user logs in inside the window (MFA included), then `edgectl stop <name>`. After that the same `start --profile` command opens that persistent profile.
+- Errors come back as `{"error", "code"}`. `LOGIN_NEEDED` means the session reached a login page: ask the user to log in (Linux: in their normal Edge, then start a new clone; Windows: `edgectl login <name>`). Never type the user's password yourself unless they ask.
+
+## Safety rules
+
+1. **Reading must not change state.** Opening a mail in the Outlook UI marks it read, opening a Teams chat moves the read marker, opening an Excel file in the browser can take a co-authoring lock. Read through the API with `fetch` (GET), not through the UI.
+2. For systems that must stay untouched, start with `--readonly`: a guard fails every non-GET request from any client of that browser (edgectl, agent-browser, Playwright, the page itself). Allow specific read-only POSTs with `--allow <regex>` (for example Jira `search/jql`).
+3. A write (send, post, comment, upload, delete) only after the user approved that exact content. After a write, read it back and report what the read-back shows.
+4. Tokens and cookies stay on the machine. `edgectl tokens` masks values; use `--print` only to pipe a value into a local script, never into chat output or an external service.
+5. `edgectl stop` every session you started, then `edgectl ls` to confirm. `edgectl gc` removes leftovers of crashed runs.
+
+## Tips
+
+- `edgectl fetch` runs inside a tab of the target origin, so cookies and CORS behave like the app. If the app redirected to another origin (outlook.office.com to outlook.cloud.microsoft), fetch retries on the page origin, then from Node with the session cookies. `--via page|node` forces one path.
+- `edgectl token --reuse --save KEY` returns the saved token while it is valid, so loops do not reopen the app.
+- `edgectl ab ...` keeps agent-browser and edgectl on the same tab in both directions.
+- `edgectl open URL --new` gives each sub-task its own tab; `edgectl tabs` lists them.
+- Headless sessions send a normal desktop user agent; `--ua keep` disables that.

@@ -1,0 +1,14 @@
+{
+  "name": "edge-pilot",
+  "owner": {
+    "name": "ntphiep"
+  },
+  "description": "edgectl: drive Edge or Chrome with your real logins from Claude Code.",
+  "plugins": [
+    {
+      "name": "edge-pilot",
+      "source": "./plugins/edge-pilot",
+      "description": "Drive Microsoft Edge or Chrome with your real logins through the edgectl CLI."
+    }
+  ]
+}

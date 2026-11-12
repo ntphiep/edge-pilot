@@ -1,0 +1,585 @@
+// edgectl: drive Microsoft Edge (or Chrome) through CDP with the user's real logins.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { CDP, sleep } from './cdp.mjs';
+import { browserInfo, browserVersion, listProfiles, pilotHome, slug, IS_WIN } from './platform.mjs';
+import {
+  start, stop, gc, pickSession, listSessions, alive, writeSession, readSession, tokensFile, guardLog,
+  importProfile, listPersistent, linkPersistent, PilotError,
+} from './session.mjs';
+import { resolveProfile } from './platform.mjs';
+import { runGuard } from './guard.mjs';
+
+const VERSION = '0.1.0';
+const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
+const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep']);
+const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
+const SHORT = { s: 'session', X: 'method', H: 'H', d: 'data', o: 'out', h: 'help' };
+
+function parse(argv) {
+  const pos = []; const opt = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { opt._rest = argv.slice(i + 1); break; }
+    let key = null;
+    if (a.startsWith('--')) key = a.slice(2);
+    else if (/^-[A-Za-z]$/.test(a)) key = SHORT[a[1]] || a[1];
+    if (!key) { pos.push(a); continue; }
+    let val;
+    if (key.includes('=')) [key, val] = [key.slice(0, key.indexOf('=')), key.slice(key.indexOf('=') + 1)];
+    else if (BOOL.has(key)) val = true;
+    else val = argv[++i];
+    if (MULTI.has(key)) (opt[key] ||= []).push(val); else opt[key] = val;
+  }
+  return { pos, opt };
+}
+
+const out = (o) => process.stdout.write((typeof o === 'string' ? o : JSON.stringify(o, null, 2)) + '\n');
+const info = (s) => process.stderr.write(s + '\n');
+
+function mask(v) {
+  if (!v) return v;
+  return v.length <= 16 ? '***' : `${v.slice(0, 10)}...${v.slice(-4)} (${v.length} chars)`;
+}
+
+function jwtInfo(v) {
+  const m = /([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]*)/.exec(v || '');
+  if (!m) return null;
+  try {
+    const p = JSON.parse(Buffer.from(m[2], 'base64url').toString());
+    const scp = p.scp && p.scp.length > 120 ? `${p.scp.slice(0, 120)}... (${p.scp.split(' ').length} scopes)` : p.scp;
+    return { aud: p.aud, scp, exp: p.exp ? new Date(p.exp * 1000).toISOString() : undefined, upn: p.upn || p.unique_name || p.email };
+  } catch { return null; }
+}
+
+async function withSession(opt, fn) {
+  const s = await pickSession(opt.session);
+  const c = await CDP.connect(s.cdp);
+  try { return await fn(s, c); } finally { c.close(); }
+}
+
+// The tab a command acts on: --tab (id prefix, index or URL substring), --new, the session's last tab, or the first tab.
+async function getPage(c, s, opt) {
+  const pages = await c.pages();
+  let t = null;
+  if (opt.new) {
+    const p = await c.newPage();
+    s.tab = p.targetId; writeSession(s);
+    return p;
+  }
+  if (opt.tab !== undefined) {
+    const k = String(opt.tab);
+    t = pages.find((p) => p.targetId.startsWith(k)) || (/^\d+$/.test(k) ? pages[Number(k)] : null) || pages.find((p) => p.url.includes(k));
+    if (!t) throw new PilotError('NO_TAB', `no tab matches "${k}"; run: edgectl tabs`);
+  }
+  t ||= pages.find((p) => p.targetId === s.tab) || pages[0];
+  if (!t) return getPage(c, s, { new: true });
+  if (s.tab !== t.targetId) { s.tab = t.targetId; writeSession(s); }
+  return c.attach(t.targetId);
+}
+
+function readArg(v) {
+  if (typeof v !== 'string') return v;
+  if (v.startsWith('@')) return fs.readFileSync(v.slice(1), 'utf8');
+  if (v === '-') return fs.readFileSync(0, 'utf8');
+  return v;
+}
+
+function loadTokens(name) {
+  try { return JSON.parse(fs.readFileSync(tokensFile(name), 'utf8')); } catch { return {}; }
+}
+
+function saveTokens(name, t) {
+  fs.writeFileSync(tokensFile(name), JSON.stringify(t, null, 2), { mode: 0o600 });
+}
+
+function headerList(list = []) {
+  const h = {};
+  for (const line of list) {
+    const i = line.indexOf(':');
+    if (i > 0) h[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return h;
+}
+
+const cmds = {};
+
+cmds.help = () => out(`edgectl ${VERSION}: drive Edge/Chrome over CDP with your real logins.
+
+Sessions
+  doctor                              browser, profiles, sessions, agent-browser
+  profiles                            real profiles with their signed-in account
+  start [name] [--profile P] [--mode auto|clone|persist|fresh] [--persist NAME]
+        [--headed] [--readonly [--allow RE]...] [--url U] [--include ENTRY]... [--full]
+        [--browser edge|chrome] [--port N] [--arg FLAG]... [--ua STRING|keep]
+  ls | stop [name|--all] | gc | cdp [-s name]
+  login NAME [--for PROFILE] [--url U]  headed persistent profile, log in once (MFA etc.);
+                                      --for links it to a real profile (needed on Windows)
+  import NAME --profile P [--full]    seed a persistent profile from a real one (browser closed)
+  persist                             list persistent profiles
+
+Page work (-s NAME picks the session; default: the only running one)
+  tabs | open URL [--new] [--wait load|domcontentloaded|none|MS] | close-tab [--tab T]
+  eval JS|@file.js [--tab T]          run JS in the page, print the JSON value
+  fetch URL [-X M] [-H 'K: V']... [-d DATA|@file] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers]
+                                      HTTP from inside the page: cookies, CORS and captured tokens
+  token [--url PAGE] --match RE [--header authorization]... [--save KEY] [--reuse] [--timeout S] [--print]
+                                      capture auth headers the web app sends
+  tokens [--print]                    saved tokens of the session
+  net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--all-tabs]
+                                      record requests (tab + its workers) to discover APIs
+  shot FILE [--url U] [--full] [--selector CSS] | pdf FILE [--url U]
+  cookies [--domain D] [--format json|netscape|header --url U]
+  download --url U | --click CSS [--dir D] [--timeout S]
+  ab [agent-browser args]             agent-browser (snapshot, click @e3, fill...) on this session
+`);
+
+cmds.doctor = async () => {
+  const res = { edgectl: VERSION, node: process.version, platform: process.platform, home: pilotHome(), browsers: {} };
+  for (const n of ['edge', 'chrome']) {
+    const b = browserInfo(n);
+    res.browsers[n] = { exe: b.exe, version: b.exe ? browserVersion(b.exe) : null, userData: b.data, profiles: b.exe ? listProfiles(b.data) : [] };
+  }
+  const ab = agentBrowser(['--version'], process.env, false);
+  res.agentBrowser = ab.status === 0 ? ab.stdout.trim() : 'not installed (npm i -g agent-browser)';
+  res.sessions = [];
+  for (const s of listSessions()) res.sessions.push({ name: s.name, mode: s.mode, profile: s.profile, cdp: s.cdp, alive: await alive(s) });
+  res.persistent = listPersistent().map((p) => p.name);
+  out(res);
+};
+
+cmds.profiles = async (pos, opt) => {
+  const b = browserInfo(opt.browser || 'edge');
+  out({ browser: b.name, userData: b.data, profiles: listProfiles(b.data), persistent: listPersistent() });
+};
+
+cmds.start = async (pos, opt) => {
+  const s = await start(pos[0] || opt.session || 'default', {
+    profile: opt.profile, mode: opt.mode, persist: opt.persist, headed: opt.headed, url: opt.url,
+    include: (opt.include || []).flatMap((x) => x.split(',')), full: opt.full, browser: opt.browser,
+    port: opt.port, args: opt.arg, readonly: opt.readonly, windowSize: opt['window-size'], ua: opt.ua,
+  });
+  if (opt.readonly && !s.reused) {
+    fs.rmSync(guardLog(s.name), { force: true });
+    const g = spawn(process.execPath, [SELF, '_guard', s.name, ...(opt.allow || []).flatMap((a) => ['--allow', a])],
+      { detached: true, stdio: 'ignore', windowsHide: true });
+    g.unref();
+    s.guardPid = g.pid;
+    for (let i = 0; i < 40; i++) {
+      await sleep(250);
+      if (fs.existsSync(guardLog(s.name)) && fs.readFileSync(guardLog(s.name), 'utf8').includes('"armed"')) break;
+    }
+    writeSession(s);
+  }
+  out(s);
+};
+
+cmds._guard = async (pos, opt) => {
+  const s = readSession(pos[0]);
+  await runGuard({ cdpUrl: s.cdp, allow: opt.allow || [], logFile: guardLog(s.name) });
+  await new Promise(() => {}); // stay attached until the browser closes
+};
+
+cmds.login = async (pos, opt) => {
+  const name = pos[0];
+  if (!name) throw new PilotError('USAGE', 'usage: edgectl login NAME [--for PROFILE] [--url URL]');
+  const browser = opt.browser || 'edge';
+  if (opt.for) linkPersistent(name, browser, resolveProfile(browserInfo(browser).data, opt.for));
+  const s = await start(name, { persist: name, headed: true, url: opt.url, browser });
+  const later = opt.for ? `edgectl start <session> --profile "${opt.for}"` : `edgectl start <session> --persist ${slug(name)}`;
+  out({ ...s, next: `log in inside the window (tick "stay signed in"), then run: edgectl stop ${s.name}. Later: ${later}` });
+};
+
+cmds.import = async (pos, opt) => {
+  if (!pos[0] || !opt.profile) throw new PilotError('USAGE', 'usage: edgectl import NAME --profile <dir|email|name> [--full]');
+  out(importProfile(pos[0], { profile: opt.profile, full: opt.full, browser: opt.browser, include: opt.include }));
+};
+
+cmds.persist = async () => out(listPersistent());
+
+cmds.ls = async () => {
+  const res = [];
+  for (const s of listSessions()) {
+    res.push({ name: s.name, alive: await alive(s), mode: s.mode, profile: s.profile?.account || s.profile?.dir, cdp: s.cdp, headed: s.headed, readonly: s.readonly });
+  }
+  out(res);
+};
+
+cmds.stop = async (pos, opt) => {
+  const targets = opt.all ? listSessions() : [await pickSession(pos[0] || opt.session).catch(() => readSession(pos[0] || opt.session))];
+  const res = [];
+  for (const s of targets.filter(Boolean)) {
+    agentBrowser(['--session', abSession(s), 'close'], process.env, false); // stop its daemon, if any
+    res.push(await stop(s));
+  }
+  if (!res.length) throw new PilotError('NO_SESSION', 'nothing to stop');
+  out(res);
+};
+
+cmds.gc = async () => out(await gc());
+
+cmds.cdp = async (pos, opt) => {
+  const s = await pickSession(pos[0] || opt.session);
+  const c = await CDP.connect(s.cdp); const ws = c.version.webSocketDebuggerUrl; c.close();
+  out({ name: s.name, cdp: s.cdp, port: s.port, ws, playwright: `chromium.connect_over_cdp("${s.cdp}")`, agentBrowser: `agent-browser --cdp ${s.port} ...` });
+};
+
+cmds.tabs = (pos, opt) => withSession(opt, async (s, c) => {
+  const pages = await c.pages();
+  out(pages.map((p, i) => ({ i, id: p.targetId.slice(0, 8), current: p.targetId === s.tab, title: p.title, url: p.url })));
+});
+
+cmds.open = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!pos[0]) throw new PilotError('USAGE', 'usage: edgectl open URL [--new] [--wait load|domcontentloaded|none|MS]');
+  const p = await getPage(c, s, opt);
+  await p.goto(pos[0], { wait: opt.wait || 'load' });
+  out({ tab: p.targetId.slice(0, 8), url: await p.url(), title: await p.evaluate('document.title') });
+});
+
+cmds['close-tab'] = (pos, opt) => withSession(opt, async (s, c) => {
+  const p = await getPage(c, s, opt);
+  await c.send('Target.closeTarget', { targetId: p.targetId });
+  out({ closed: p.targetId.slice(0, 8) });
+});
+
+cmds.eval = (pos, opt) => withSession(opt, async (s, c) => {
+  const p = await getPage(c, s, opt);
+  if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
+  const v = await p.evaluate(readArg(pos[0]), { timeoutMs: (Number(opt.timeout) || 120) * 1000 });
+  out(v === undefined ? 'undefined' : v);
+});
+
+const FETCH_JS = `async (url, init, binary) => {
+  try {
+    const r = await fetch(url, init);
+    const headers = {}; r.headers.forEach((v, k) => { headers[k] = v; });
+    if (!binary) return { status: r.status, headers, body: await r.text() };
+    const b = new Uint8Array(await r.arrayBuffer()); let s = '';
+    for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768));
+    return { status: r.status, headers, b64: btoa(s) };
+  } catch (e) { return { status: 0, error: String(e) }; }
+}`;
+
+async function pageForOrigin(c, s, opt, url) {
+  if (opt.tab !== undefined) return getPage(c, s, opt);
+  const want = new URL(opt.from || url).origin;
+  const alias = (s.originAlias ||= {})[want]; // where a redirect took us last time (outlook.office.com -> outlook.cloud.microsoft)
+  const pages = await c.pages();
+  const hit = pages.find((p) => p.url.startsWith(`${want}/`)) || (alias && pages.find((p) => p.url.startsWith(`${alias}/`)));
+  if (hit) return c.attach(hit.targetId);
+  const p = await c.newPage();
+  await p.goto(opt.from || `${want}/`, { wait: 'domcontentloaded' });
+  const landed = new URL(await p.url()).origin;
+  if (landed !== want) { s.originAlias[want] = landed; writeSession(s); }
+  return p;
+}
+
+cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
+  const url = pos[0];
+  if (!url) throw new PilotError('USAGE', 'usage: edgectl fetch URL [-X METHOD] [-H "K: V"] [-d DATA] [--token KEY] [-o FILE]');
+  const headers = { ...headerList(opt.H) };
+  if (opt.token) {
+    const t = loadTokens(s.name)[opt.token];
+    if (!t) throw new PilotError('NO_TOKEN', `no token "${opt.token}" in session ${s.name}; capture it with: edgectl token --match ... --save ${opt.token}`);
+    Object.assign(headers, t.headers);
+  }
+  const init = { method: opt.method || (opt.data ? 'POST' : 'GET'), headers, credentials: 'include' };
+  if (opt.data !== undefined) init.body = readArg(opt.data);
+  const p = await pageForOrigin(c, s, opt, url);
+  let r = opt.via === 'node' ? { status: 0, error: 'skipped' } : await p.call(FETCH_JS, url, init, !!opt.out);
+  const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase());
+  if (r.status === 0 && s.readonly && unsafe) throw new PilotError('READONLY', `${init.method} ${url} failed inside a read-only session (the guard blocks it; add --allow at start to permit)`);
+  if (r.status === 0 && opt.via !== 'page') {
+    // Blocked by CORS or the network inside the page: first try the origin the app redirected to,
+    // then send the request from Node with the session cookies and headers (no CORS outside a page).
+    const pageOrigin = new URL(await p.url()).origin;
+    const u = new URL(url);
+    if (opt.via !== 'node' && pageOrigin !== u.origin && /^https?:/.test(pageOrigin)) {
+      const alt = pageOrigin + u.pathname + u.search;
+      const r2 = await p.call(FETCH_JS, alt, init, !!opt.out);
+      if (r2.status !== 0) { info(`note: sent to ${pageOrigin} (the page's origin) instead of ${u.origin}`); r = r2; }
+    }
+    if (r.status === 0) {
+      const { cookies } = await p.send('Network.getCookies', { urls: [url] });
+      const h = { ...init.headers };
+      if (cookies.length && !Object.keys(h).some((k) => k.toLowerCase() === 'cookie')) h.cookie = cookies.map((k) => `${k.name}=${k.value}`).join('; ');
+      h['user-agent'] ||= (await p.evaluate('navigator.userAgent'));
+      try {
+        const resp = await fetch(url, { method: init.method, headers: h, body: init.body, redirect: 'follow' });
+        const headers = Object.fromEntries(resp.headers.entries());
+        r = opt.out ? { status: resp.status, headers, b64: Buffer.from(await resp.arrayBuffer()).toString('base64') }
+          : { status: resp.status, headers, body: await resp.text() };
+        if (opt.via !== 'node') info('note: page fetch failed (CORS or network); sent from Node with the session cookies');
+      } catch (e) {
+        throw new PilotError('FETCH_FAILED', `fetch ${url}: in page and from Node both failed: ${e.message}`);
+      }
+    }
+  }
+  if (r.status === 0) throw new PilotError('FETCH_FAILED', `fetch ${url}: ${r.error}`);
+  if (opt.out) {
+    const buf = Buffer.from(r.b64, 'base64');
+    fs.mkdirSync(path.dirname(path.resolve(opt.out)), { recursive: true });
+    fs.writeFileSync(opt.out, buf);
+    out({ status: r.status, contentType: r.headers['content-type'], bytes: buf.length, out: path.resolve(opt.out), ...(opt.headers ? { headers: r.headers } : {}) });
+  } else {
+    if (opt.headers) info(JSON.stringify({ status: r.status, headers: r.headers }));
+    else info(`HTTP ${r.status}`);
+    process.stdout.write(r.body + (r.body.endsWith('\n') ? '' : '\n'));
+  }
+  if (r.status >= 400) process.exitCode = 1;
+});
+
+// Network events of a tab and of every worker and iframe it starts; with allTabs, of every target of the browser
+// (service and shared workers included). Web apps like Teams call their APIs from workers, not from the page.
+async function watchNetwork(c, page, { allTabs = false, enableParams = {} } = {}) {
+  const sessions = new Set([page.sessionId]);
+  const enable = (sid) => c.send('Network.enable', enableParams, sid).catch(() => {});
+  const autoAttach = (sid) => c.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid).catch(() => {});
+  const offAttach = c.on((m, e, sid) => {
+    if (m === 'Target.attachedToTarget' && (sessions.has(sid) || (allTabs && !sid)) && !sessions.has(e.sessionId)) {
+      sessions.add(e.sessionId); enable(e.sessionId); autoAttach(e.sessionId);
+    }
+  });
+  await enable(page.sessionId); await autoAttach(page.sessionId);
+  if (allTabs) await autoAttach(undefined);
+  return { on: (fn) => { const off = c.on((m, e, sid) => { if (sessions.has(sid)) fn(m, e, sid); }); return () => { off(); offAttach(); }; } };
+}
+
+cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!opt.match) throw new PilotError('USAGE', 'usage: edgectl token [--url PAGE] --match URL_REGEX [--header authorization]... [--save KEY]');
+  const want = (opt.header ? [].concat(opt.header) : ['authorization']).map((h) => h.toLowerCase());
+  const keepExtra = (opt['keep-header'] || []).map((h) => h.toLowerCase());
+  const re = new RegExp(opt.match);
+  const store = loadTokens(s.name);
+  const key = opt.save || null;
+  if (opt.reuse && key && store[key]) {
+    const exp = Date.parse(store[key].exp || '');
+    if (!exp || exp > Date.now() + 120000) {
+      out({ key, reused: true, url: store[key].url, exp: store[key].exp, headers: Object.fromEntries(Object.entries(store[key].headers).map(([k, v]) => [k, opt.print ? v : mask(v)])) });
+      return;
+    }
+  }
+  const p = await getPage(c, s, opt);
+  const net = await watchNetwork(c, p, { allTabs: true });
+  const found = await new Promise((resolve) => {
+    const timer = setTimeout(() => { off(); resolve(null); }, (Number(opt.timeout) || 90) * 1000);
+    const off = net.on((m, e) => {
+      if (m !== 'Network.requestWillBeSent' && m !== 'Network.requestWillBeSentExtraInfo') return;
+      const reqUrl = e.request?.url || e.headers?.[':path'] || '';
+      const hdrs = e.request?.headers || e.headers || {};
+      const lower = Object.fromEntries(Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v]));
+      if (m === 'Network.requestWillBeSent' && !re.test(reqUrl)) return;
+      if (m === 'Network.requestWillBeSentExtraInfo' && !(lower[':path'] && re.test(lower[':authority'] + lower[':path'])) && !re.test(reqUrl)) return;
+      if (!want.every((h) => lower[h])) return;
+      const picked = {};
+      for (const h of [...want, ...keepExtra]) if (lower[h]) picked[h] = lower[h];
+      clearTimeout(timer); off();
+      resolve({ url: reqUrl || `https://${lower[':authority']}${lower[':path']}`, headers: picked });
+    });
+    if (opt.url) p.goto(opt.url, { wait: 'none' }).catch(() => {});
+  });
+  if (!found) {
+    const where = await p.url().catch(() => '?');
+    const login = /login\.microsoftonline|login\.live|accounts\.google|\/login|signin|sso/i.test(where);
+    throw new PilotError(login ? 'LOGIN_NEEDED' : 'TOKEN_NOT_FOUND',
+      login ? `the page is on a login screen (${where}); refresh the login: edgectl login <persistent-name> --url ${opt.url || where}, or log in with the real browser and start a new clone`
+        : `no request matching /${opt.match}/ with header(s) ${want.join(', ')} within the timeout; last page ${where}. Try: edgectl net --url ${opt.url || where} --seconds 20`);
+  }
+  const k = key || new URL(found.url).host;
+  const auth = found.headers.authorization || Object.values(found.headers)[0];
+  const jwt = jwtInfo(auth);
+  store[k] = { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp };
+  saveTokens(s.name, store);
+  out({ key: k, url: found.url, jwt, headers: Object.fromEntries(Object.entries(found.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name) });
+});
+
+cmds.tokens = async (pos, opt) => {
+  const s = await pickSession(opt.session);
+  const t = loadTokens(s.name);
+  out(Object.fromEntries(Object.entries(t).map(([k, v]) => [k, { ...v, headers: Object.fromEntries(Object.entries(v.headers).map(([h, x]) => [h, opt.print ? x : mask(x)])) }])));
+};
+
+cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
+  const p = await getPage(c, s, opt);
+  const re = opt.match ? new RegExp(opt.match) : null;
+  const reqs = new Map(); let n = 0;
+  if (opt.bodies) fs.mkdirSync(opt.bodies, { recursive: true });
+  const net = await watchNetwork(c, p, { allTabs: !!opt['all-tabs'], enableParams: { maxPostDataSize: 65536 } });
+  const pendingBodies = [];
+  net.on((m, e, sid) => {
+    if (m === 'Network.requestWillBeSent') {
+      if (re && !re.test(e.request.url)) return;
+      reqs.set(e.requestId, { method: e.request.method, url: e.request.url, type: e.type, postData: e.request.postData?.slice(0, 2000) });
+    } else if (m === 'Network.responseReceived') {
+      const r = reqs.get(e.requestId); if (!r) return;
+      Object.assign(r, { status: e.response.status, mime: e.response.mimeType });
+    } else if (m === 'Network.loadingFinished') {
+      const r = reqs.get(e.requestId); if (!r) return;
+      reqs.delete(e.requestId);
+      if (opt.bodies && /json|text|xml|javascript/.test(r.mime || '') && (opt['bodies-all'] || ['XHR', 'Fetch'].includes(r.type))) {
+        const file = path.join(opt.bodies, `${String(++n).padStart(3, '0')}-${slug(new URL(r.url).host + new URL(r.url).pathname).slice(0, 80)}.txt`);
+        pendingBodies.push(c.send('Network.getResponseBody', { requestId: e.requestId }, sid)
+          .then((b) => { fs.writeFileSync(file, b.base64Encoded ? Buffer.from(b.body, 'base64') : b.body); r.body = file; })
+          .catch(() => {}).then(() => out(JSON.stringify(r))));
+      } else out(JSON.stringify(r));
+    } else if (m === 'Network.loadingFailed') {
+      const r = reqs.get(e.requestId); if (!r) return;
+      reqs.delete(e.requestId); out(JSON.stringify({ ...r, failed: e.errorText }));
+    }
+  });
+  if (opt.url) p.goto(opt.url, { wait: 'none' }).catch(() => {});
+  await sleep((Number(opt.seconds) || 15) * 1000);
+  await Promise.all(pendingBodies);
+  for (const r of reqs.values()) out(JSON.stringify({ ...r, pending: true }));
+});
+
+cmds.shot = (pos, opt) => withSession(opt, async (s, c) => {
+  const file = pos[0] || 'shot.png';
+  const p = await getPage(c, s, opt);
+  if (opt.width) await p.send('Emulation.setDeviceMetricsOverride', { width: Number(opt.width), height: Number(opt.height) || 900, deviceScaleFactor: 1, mobile: false });
+  if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
+  const params = { format: file.endsWith('.jpg') || file.endsWith('.jpeg') ? 'jpeg' : 'png' };
+  if (opt.selector) {
+    const box = await p.call(`(sel) => { const e = document.querySelector(sel); if (!e) return null; e.scrollIntoView({block:'center'});
+      const r = e.getBoundingClientRect(); return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height }; }`, opt.selector);
+    if (!box) throw new PilotError('NO_ELEMENT', `no element matches ${opt.selector}`);
+    Object.assign(params, { clip: { ...box, scale: 1 }, captureBeyondViewport: true });
+  } else if (opt.full) {
+    const m = await p.send('Page.getLayoutMetrics');
+    const sz = m.cssContentSize || m.contentSize;
+    Object.assign(params, { clip: { x: 0, y: 0, width: sz.width, height: sz.height, scale: 1 }, captureBeyondViewport: true });
+  }
+  const { data } = await p.send('Page.captureScreenshot', params);
+  fs.writeFileSync(file, Buffer.from(data, 'base64'));
+  out({ out: path.resolve(file), url: await p.url() });
+});
+
+cmds.pdf = (pos, opt) => withSession(opt, async (s, c) => {
+  const file = pos[0] || 'page.pdf';
+  const p = await getPage(c, s, opt);
+  if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
+  const { data } = await p.send('Page.printToPDF', { printBackground: true, preferCSSPageSize: true });
+  fs.writeFileSync(file, Buffer.from(data, 'base64'));
+  out({ out: path.resolve(file), url: await p.url() });
+});
+
+cmds.cookies = (pos, opt) => withSession(opt, async (s, c) => {
+  let cookies;
+  if (opt.url) {
+    const p = await getPage(c, s, opt);
+    cookies = (await p.send('Network.getCookies', { urls: [opt.url] })).cookies;
+  } else {
+    cookies = (await c.send('Storage.getCookies')).cookies;
+  }
+  if (opt.domain) cookies = cookies.filter((k) => k.domain.replace(/^\./, '').endsWith(opt.domain.replace(/^\./, '')));
+  const fmt = opt.format || 'json';
+  if (fmt === 'header') out(cookies.map((k) => `${k.name}=${k.value}`).join('; '));
+  else if (fmt === 'netscape') {
+    out(['# Netscape HTTP Cookie File', ...cookies.map((k) => [k.domain, k.domain.startsWith('.') ? 'TRUE' : 'FALSE', k.path,
+      k.secure ? 'TRUE' : 'FALSE', Math.max(0, Math.round(k.expires || 0)), k.name, k.value].join('\t'))].join('\n'));
+  } else out(cookies);
+});
+
+cmds.download = (pos, opt) => withSession(opt, async (s, c) => {
+  const dir = path.resolve(opt.dir || '.');
+  fs.mkdirSync(dir, { recursive: true });
+  await c.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir, eventsEnabled: true });
+  const begin = c.waitFor('Browser.downloadWillBegin', { timeoutMs: (Number(opt.timeout) || 120) * 1000 });
+  const p = await getPage(c, s, opt);
+  if (opt.url) p.goto(opt.url, { wait: 'none' }).catch(() => {});
+  else if (opt.click) await p.call('(sel) => { const e = document.querySelector(sel); if (!e) throw new Error("no element " + sel); e.click(); }', opt.click);
+  else throw new PilotError('USAGE', 'usage: edgectl download --url URL | --click CSS [--dir DIR]');
+  const b = await begin;
+  const done = await c.waitFor('Browser.downloadProgress', { pred: (e) => e.guid === b.guid && e.state !== 'inProgress', timeoutMs: (Number(opt.timeout) || 120) * 1000 });
+  if (done.state !== 'completed') throw new PilotError('DOWNLOAD_FAILED', `download ${b.suggestedFilename} ${done.state}`);
+  out({ out: path.join(dir, b.suggestedFilename), bytes: done.receivedBytes, url: b.url });
+});
+
+// On Windows npm installs agent-browser as a .cmd shim; run its JS entry with node instead (no shell, no quoting issues).
+function agentBrowserCmd() {
+  if (!IS_WIN) return ['agent-browser', []];
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const js = path.join(dir, 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
+    if (fs.existsSync(js)) return [process.execPath, [js]];
+  }
+  const js = path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
+  return fs.existsSync(js) ? [process.execPath, [js]] : ['agent-browser.exe', []];
+}
+
+// agent-browser starts a background daemon on first use. The daemon inherits the handles of the call that started it,
+// so output goes through temp files: a pipe (ours or the caller's) would then stay open and hang the caller.
+function agentBrowser(args, env, print) {
+  const [cmd, pre] = agentBrowserCmd();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-pilot-ab-'));
+  const o = fs.openSync(path.join(tmp, 'out'), 'w'); const e = fs.openSync(path.join(tmp, 'err'), 'w');
+  const r = spawnSync(cmd, [...pre, ...args], { stdio: ['ignore', o, e], env, windowsHide: true });
+  fs.closeSync(o); fs.closeSync(e);
+  r.stdout = fs.readFileSync(path.join(tmp, 'out'), 'utf8'); r.stderr = fs.readFileSync(path.join(tmp, 'err'), 'utf8');
+  fs.rmSync(tmp, { recursive: true, force: true });
+  if (print) { process.stdout.write(r.stdout); process.stderr.write(r.stderr); }
+  return r;
+}
+
+// One agent-browser daemon per browser launch, so a restarted session never reuses a daemon bound to an old port.
+export function abSession(s) { return `ep-${s.name}-${s.port}`; }
+
+function abTabs(port, env) {
+  const r = agentBrowser(['--cdp', String(port), '--json', 'tab', 'list'], env, false);
+  try { return JSON.parse(r.stdout).data.tabs; } catch { return null; }
+}
+
+// Run agent-browser on the session. Before the command, agent-browser is switched to edgectl's current tab;
+// after it, edgectl's current tab follows the tab agent-browser left active. Both lists share the CDP target order.
+cmds.ab = async (pos, opt, raw) => {
+  const s = await pickSession(opt.session);
+  const rest = raw.filter((a, i) => !(a === '-s' || a === '--session' || raw[i - 1] === '-s' || raw[i - 1] === '--session'));
+  const env = { ...process.env, AGENT_BROWSER_SESSION: process.env.AGENT_BROWSER_SESSION || abSession(s) };
+  const c = await CDP.connect(s.cdp);
+  try {
+    let pages = await c.pages();
+    const cur = pages.find((p) => p.targetId === s.tab);
+    const tabs = cur ? abTabs(s.port, env) : null;
+    if (tabs) {
+      // CDP target order is not stable and agent-browser titles can lag, so tabs are matched by URL;
+      // several tabs on the same URL are matched by rank.
+      const same = (t, p) => t.url === p.url;
+      const dupPages = pages.filter((p) => same(cur, p));
+      const dupTabs = tabs.filter((t) => same(t, cur));
+      const want = dupTabs[dupPages.findIndex((p) => p.targetId === cur.targetId)] || dupTabs[0];
+      if (want && !want.active && !(dupTabs.length > 1 && dupTabs.some((t) => t.active))) {
+        agentBrowser(['--cdp', String(s.port), 'tab', want.tabId], env, false);
+      }
+    }
+    const r = agentBrowser(['--cdp', String(s.port), ...rest], env, true);
+    if (r.error) throw new PilotError('NO_AGENT_BROWSER', 'agent-browser not found; install it with: npm i -g agent-browser');
+    process.exitCode = r.status ?? 1;
+    pages = await c.pages();
+    const active = (abTabs(s.port, env) || []).find((t) => t.active);
+    if (active) {
+      const curNow = pages.find((p) => p.targetId === s.tab);
+      const match = pages.filter((p) => p.url === active.url);
+      if (!(curNow && curNow.url === active.url) && match.length >= 1) { s.tab = match[0].targetId; writeSession(s); }
+    }
+  } finally { c.close(); }
+};
+
+export async function main(argv) {
+  const [cmd = 'help', ...rest] = argv;
+  // agent-browser flags are passed through untouched; only -s/--session is read here.
+  const si = rest.findIndex((a) => a === '-s' || a === '--session');
+  const { pos, opt } = cmd === 'ab' ? { pos: [], opt: { session: si >= 0 ? rest[si + 1] : undefined } } : parse(rest);
+  const fn = cmds[cmd];
+  if (!fn || opt.help) return cmds.help();
+  try {
+    await fn(pos, opt, rest);
+  } catch (e) {
+    process.stderr.write(JSON.stringify({ error: e.message, code: e.code || 'ERROR' }, null, 2) + '\n');
+    process.exitCode = 1;
+  }
+  // Normally the process ends by itself here. A page listener still pending must not keep it alive:
+  // the unref'd timer fires only if something else holds the event loop.
+  if (cmd !== '_guard') setTimeout(() => process.exit(process.exitCode || 0), 1500).unref();
+}
