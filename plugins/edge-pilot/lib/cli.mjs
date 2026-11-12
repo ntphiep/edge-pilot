@@ -13,7 +13,7 @@ import {
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
@@ -61,9 +61,20 @@ async function withSession(opt, fn) {
   try { return await fn(s, c); } finally { c.close(); }
 }
 
-// The tab a command acts on: --tab (id prefix, index or URL substring), --new, the session's last tab, or the first tab.
-async function getPage(c, s, opt) {
+// Tabs in a stable order (first seen first): CDP returns targets in a changing order, so indexes from
+// `edgectl tabs` stay valid across commands.
+async function orderedPages(c, s) {
   const pages = await c.pages();
+  const ids = new Set(pages.map((p) => p.targetId));
+  const order = (s.tabOrder || []).filter((id) => ids.has(id));
+  for (const p of pages) if (!order.includes(p.targetId)) order.push(p.targetId);
+  if (JSON.stringify(order) !== JSON.stringify(s.tabOrder)) { s.tabOrder = order; writeSession(s); }
+  return order.map((id) => pages.find((p) => p.targetId === id));
+}
+
+// The tab a command acts on: --tab (index, id prefix or URL substring), --new, the session's last tab, or the first tab.
+async function getPage(c, s, opt) {
+  const pages = await orderedPages(c, s);
   let t = null;
   if (opt.new) {
     const p = await c.newPage();
@@ -135,7 +146,7 @@ Sessions
 Page work (-s NAME picks the session; default: the only running one)
   tabs | open URL [--new] [--wait load|domcontentloaded|none|MS] | close-tab [--tab T]
   eval JS|@file.js [--tab T]          run JS in the page, print the JSON value
-  fetch URL [-X M] [-H 'K: V']... [-d DATA|@file] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers]
+  fetch URL [-X M] [-H 'K: V']... [-d DATA|@file] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers] [--timeout S]
                                       HTTP from inside the page: cookies, CORS and captured tokens
   token [--url PAGE] --match RE [--header authorization]... [--save KEY] [--reuse] [--timeout S] [--print]
                                       capture auth headers the web app sends
@@ -247,7 +258,7 @@ cmds.cdp = async (pos, opt) => {
 };
 
 cmds.tabs = (pos, opt) => withSession(opt, async (s, c) => {
-  const pages = await c.pages();
+  const pages = await orderedPages(c, s);
   out(pages.map((p, i) => ({ i, id: p.targetId.slice(0, 8), current: p.targetId === s.tab, title: p.title, url: p.url })));
 });
 
@@ -271,9 +282,9 @@ cmds.eval = (pos, opt) => withSession(opt, async (s, c) => {
   out(v === undefined ? 'undefined' : v);
 });
 
-const FETCH_JS = `async (url, init, binary) => {
+const FETCH_JS = `async (url, init, binary, timeoutMs) => {
   try {
-    const r = await fetch(url, init);
+    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     const headers = {}; r.headers.forEach((v, k) => { headers[k] = v; });
     if (!binary) return { status: r.status, headers, body: await r.text() };
     const b = new Uint8Array(await r.arrayBuffer()); let s = '';
@@ -306,9 +317,10 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
     Object.assign(headers, t.headers);
   }
   const init = { method: opt.method || (opt.data ? 'POST' : 'GET'), headers, credentials: 'include' };
+  const fetchMs = (Number(opt.timeout) || 60) * 1000;
   if (opt.data !== undefined) init.body = readArg(opt.data);
   const p = await pageForOrigin(c, s, opt, url);
-  let r = opt.via === 'node' ? { status: 0, error: 'skipped' } : await p.call(FETCH_JS, url, init, !!opt.out);
+  let r = opt.via === 'node' ? { status: 0, error: 'skipped' } : await p.call(FETCH_JS, url, init, !!opt.out, fetchMs);
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase());
   if (r.status === 0 && s.readonly && unsafe) throw new PilotError('READONLY', `${init.method} ${url} failed inside a read-only session (the guard blocks it; add --allow at start to permit)`);
   if (r.status === 0 && unsafe && opt.via !== 'node') {
@@ -322,7 +334,7 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
     const u = new URL(url);
     if (opt.via !== 'node' && pageOrigin !== u.origin && /^https?:/.test(pageOrigin)) {
       const alt = pageOrigin + u.pathname + u.search;
-      const r2 = await p.call(FETCH_JS, alt, init, !!opt.out);
+      const r2 = await p.call(FETCH_JS, alt, init, !!opt.out, fetchMs);
       if (r2.status !== 0) { info(`note: sent to ${pageOrigin} (the page's origin) instead of ${u.origin}`); r = r2; }
     }
     if (r.status === 0) {
@@ -331,7 +343,7 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
       if (cookies.length && !Object.keys(h).some((k) => k.toLowerCase() === 'cookie')) h.cookie = cookies.map((k) => `${k.name}=${k.value}`).join('; ');
       h['user-agent'] ||= (await p.evaluate('navigator.userAgent'));
       try {
-        const resp = await fetch(url, { method: init.method, headers: h, body: init.body, redirect: 'follow' });
+        const resp = await fetch(url, { method: init.method, headers: h, body: init.body, redirect: 'follow', signal: AbortSignal.timeout(fetchMs) });
         const headers = Object.fromEntries(resp.headers.entries());
         r = opt.out ? { status: resp.status, headers, b64: Buffer.from(await resp.arrayBuffer()).toString('base64') }
           : { status: resp.status, headers, body: await resp.text() };
@@ -592,7 +604,11 @@ cmds.ab = async (pos, opt, raw) => {
 };
 
 export async function main(argv) {
-  const [cmd = 'help', ...rest] = argv;
+  // "-s NAME" may also come before the command: edgectl -s work fetch ...
+  const lead = [];
+  while ((argv[0] === '-s' || argv[0] === '--session') && argv.length > 1) { lead.push(argv[0], argv[1]); argv = argv.slice(2); }
+  const [cmd = 'help', ...rest0] = argv;
+  const rest = [...rest0, ...lead];
   // agent-browser flags are passed through untouched; only -s/--session is read here.
   const si = rest.findIndex((a) => a === '-s' || a === '--session');
   const { pos, opt } = cmd === 'ab' ? { pos: [], opt: { session: si >= 0 ? rest[si + 1] : undefined } } : parse(rest);

@@ -232,6 +232,8 @@ export async function start(name, o = {}) {
     `--user-data-dir=${userDataDir}`, `--profile-directory=${profileDir}`,
     `--remote-debugging-port=${o.port || 0}`, '--remote-allow-origins=*',
     '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen',
+    // keep tabs that are not in front running at full speed
+    '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
   ];
   if (!o.headed) args.push('--headless=new');
   const ua = o.ua === 'keep' ? null : (o.ua || (!o.headed && desktopUA(b)));

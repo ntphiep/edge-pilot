@@ -89,6 +89,9 @@ export class CDP {
 
   async attach(targetId) {
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true });
+    // Background tabs get frozen (Chromium tab freezing, Edge sleeping tabs): timers and fetch promises never
+    // settle there. Marking the page active again makes evaluate and fetch work in any tab.
+    await this.send('Page.setWebLifecycleState', { state: 'active' }, sessionId).catch(() => {});
     return new Page(this, targetId, sessionId);
   }
 
