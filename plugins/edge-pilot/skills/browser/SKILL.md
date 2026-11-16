@@ -5,7 +5,7 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 
 # edgectl: the user's browser, scriptable
 
-`edgectl` (on PATH while this plugin is enabled; Node 22+) launches a CDP-enabled Edge on the user's login state and drives it. Every command prints JSON. Run `edgectl help` for the full list, and read `references/cli.md` before using a command for the first time.
+`edgectl` (on PATH while this plugin is enabled; Node 22+) drives Edge on the user's login state: a headless copy of a profile, a persistent automation profile, or the user's running browser itself through the bridge extension (`--mode real`). Every command prints JSON. Run `edgectl help` for the full list, and read `references/cli.md` before using a command for the first time.
 
 ## Pick the method by the task
 
@@ -16,6 +16,7 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 | Click, type, read what is on screen | `edgectl ab snapshot -i`, then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |
 | Long or repeated flow | A script that connects to `edgectl cdp` (Playwright `connect_over_cdp`) - see `references/sessions.md` |
 | Visual proof | `edgectl shot file.png --full`, `edgectl shot file.png --selector "#main"`, `edgectl pdf file.pdf` |
+| Needs the user's own logins now (Windows above all), or a tab the user already has open | `edgectl start s1 --mode real --profile <account>` (a window of the user's browser), add `--all-tabs` for the user's existing tabs |
 
 ## Start, work, stop
 
@@ -28,17 +29,18 @@ edgectl stop work                                 # always stop: clones hold coo
 ```
 
 - `-s NAME` picks a session; without it the only running session is used. Several sessions can run at once.
-- Session modes: `clone` (copy of a real profile, default on Linux and macOS), `persist` (a dedicated profile the user logs in to once with `edgectl login`), `fresh` (empty). Details: `references/sessions.md`.
-- **Windows**: Edge encrypts cookies with app-bound encryption, so a clone starts logged out and `start` fails with `APP_BOUND`. The fix is a one-time `edgectl login <name> --for "<profile dir>" --url <site>`: the user logs in inside the window (MFA included), then `edgectl stop <name>`. After that the same `start --profile` command opens that persistent profile.
+- Session modes: `clone` (copy of a real profile, default on Linux and macOS), `persist` (a dedicated profile the user logs in to once with `edgectl login`), `fresh` (empty), `real` (the user's running browser through the bridge extension). Choose `real` when the task needs the user's live logins or open tabs, `clone`/`persist` for silent background work. Details: `references/sessions.md`.
+- **Windows**: Edge encrypts cookies with app-bound encryption, so a clone starts logged out. `start` in auto mode then uses the linked persistent profile or a connected bridge, else fails with `APP_BOUND` and both setup options: the bridge (`edgectl bridge install`, then the user loads the extension once per profile; no login needed afterwards), or `edgectl login <name> --for "<profile dir>" --url <site>` (the user logs in once, MFA included, then `edgectl stop <name>`).
 - Errors come back as `{"error", "code"}`. `LOGIN_NEEDED` means the session reached a login page: ask the user to log in (Linux: in their normal Edge, then start a new clone; Windows: `edgectl login <name>`). Never type the user's password yourself unless they ask.
 
 ## Safety rules
 
 1. **Reading must not change state.** Opening a mail in the Outlook UI marks it read, opening a Teams chat moves the read marker, opening an Excel file in the browser can take a co-authoring lock. Read through the API with `fetch` (GET), not through the UI.
-2. For systems that must stay untouched, start with `--readonly`: a guard fails every non-GET request from any client of that browser (edgectl, agent-browser, Playwright, the page itself). Allow specific read-only POSTs with `--allow <regex>` (for example Jira `search/jql`).
+2. For systems that must stay untouched, start with `--readonly`: a guard fails every non-GET request from any client of that browser (edgectl, agent-browser, Playwright, the page itself); in real mode the browser enforces it for the session window. Allow specific read-only POSTs with `--allow <regex>` (for example Jira `search/jql`).
 3. A write (send, post, comment, upload, delete) only after the user approved that exact content. After a write, read it back and report what the read-back shows.
 4. Tokens and cookies stay on the machine. `edgectl tokens` masks values; use `--print` only to pipe a value into a local script, never into chat output or an external service.
 5. `edgectl stop` every session you started, then `edgectl ls` to confirm. `edgectl gc` removes leftovers of crashed runs.
+6. Real mode acts in the user's own browser: work in the session window, never close or navigate tabs you did not open, and use `--all-tabs` only when the task is about a tab the user already has open.
 
 ## Tips
 

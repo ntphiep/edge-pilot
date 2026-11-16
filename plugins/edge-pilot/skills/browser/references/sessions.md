@@ -7,12 +7,15 @@
 | `clone` | Copy of a real profile (cookies, local and session storage, preferences) in a temp folder | Deleted by `stop` | Linux and macOS: works while the user's Edge is open, never touches the real profile |
 | `persist` | Dedicated profile in `~/.edge-pilot/profiles/NAME`, logged in once by the user | Kept | Windows; or any machine where a stable automation login is wanted |
 | `fresh` | Empty profile | Deleted by `stop` | Public sites, tests |
+| `real` | The user's running browser profile itself, through the bridge extension | `stop` closes the session window | Any machine, Windows above all: every login of that profile, MFA and SSO included, with no copy and no login step |
 
-`--mode auto` (default) clones, except where a clone cannot carry cookies (Windows app-bound encryption, or a cookie file locked by the running browser): then it opens the persistent profile linked to that real profile, or fails with `APP_BOUND` / `SOURCE_LOCKED` and the exact setup command.
+`--mode auto` (default) clones, except where a clone cannot carry cookies (Windows app-bound encryption, or a cookie file locked by the running browser): then it opens the persistent profile linked to that real profile, else the connected bridge of that profile, or fails with `APP_BOUND` / `SOURCE_LOCKED` and both setup options.
+
+Pick the mode by the task: `real` when the work needs the user's own logins right now or a page the user already has open; `clone` or `persist` for long, silent or parallel background work that must not open windows on the user's screen.
 
 ### Windows: why a clone is logged out
 
-Edge and Chrome on Windows (Chromium 127 and later) encrypt cookies with an app-bound key kept in `Local State` (`os_crypt.app_bound_encrypted_key`); cookie values start with `v20` ([Google Security Blog](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html)). A browser started on a copied user data dir cannot decrypt them and starts logged out; this was tested on Edge 157, in the desktop session and over SSH. Chromium 136 and later also ignore `--remote-debugging-port` on the default user data dir ([Chrome blog](https://developer.chrome.com/blog/remote-debugging-port)), so the real profile cannot be driven directly. The supported path is a persistent automation profile:
+Edge and Chrome on Windows (Chromium 127 and later) encrypt cookies with an app-bound key kept in `Local State` (`os_crypt.app_bound_encrypted_key`); cookie values start with `v20` ([Google Security Blog](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html)). A browser started on a copied user data dir cannot decrypt them and starts logged out; this was tested on Edge 157, in the desktop session and over SSH. Chromium 136 and later also ignore `--remote-debugging-port` on the default user data dir ([Chrome blog](https://developer.chrome.com/blog/remote-debugging-port)), so the real profile cannot be opened with a DevTools port. Two supported paths remain: real mode through the bridge extension (next section), or a headless persistent automation profile:
 
 ```bash
 edgectl login work --for "Profile 1" --url https://outlook.office.com/mail/
@@ -24,6 +27,29 @@ edgectl start s1 --profile "Profile 1"      # opens persistent profile "work" au
 Cookies written by that persistent profile survive restarts (`stop` closes the browser gracefully so they are flushed). When a site logs the profile out later, run the same `login` command again.
 
 On Windows a headless browser is created through WMI (`Win32_Process.Create`), so it does not die with the terminal, SSH session or agent runner that started it; `edgectl stop` ends it.
+
+## Real mode: the bridge extension
+
+The extension `edge-pilot bridge` (folder `extension/` of the plugin) runs inside the user's browser profile and executes Chrome DevTools Protocol commands with the [chrome.debugger](https://developer.chrome.com/docs/extensions/reference/api/debugger) API. The browser starts its native messaging host (`lib/bridge-host.mjs`, [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)) as soon as the profile opens; the host serves a local endpoint that edgectl, agent-browser and Playwright use like a DevTools port.
+
+One-time setup per machine, then per browser profile:
+
+```bash
+edgectl bridge install --open
+# in the profile: edge://extensions, Developer mode on, "Load unpacked", pick ~/.edge-pilot/extension
+edgectl bridge status                       # the profile's account appears under "connected"
+edgectl start s1 --mode real --profile me@company.com
+```
+
+- Each real-mode session opens its own window of that profile and sees only the tabs of that window; `stop` closes it. `--all-tabs` instead reaches every tab of the profile and `stop` closes nothing.
+- If the profile is not open, `start --mode real` opens it in the user's browser and waits up to 30 s for the bridge.
+- While a tab is driven, the browser normally shows a bar saying that "edge-pilot bridge" started debugging it. Clicking Cancel on that bar detaches the session from the tab.
+- Everything edgectl offers works in real mode: `open`, `eval`, `fetch`, `token` (workers included), `net`, `shot`, `pdf`, `cookies`, `download`, `ab`, `--readonly`, and Playwright `connect_over_cdp` (with the URL `edgectl cdp` prints).
+- `--readonly` in real mode is enforced by the browser itself (declarativeNetRequest rules of the extension) in every tab of the session window, new tabs included. Requests of service workers, which belong to no tab, are not covered in a window session. With `--all-tabs` the rules cover the whole profile, the user's own browsing included.
+- The local endpoints need a token that is part of the session's CDP URL, and refuse any request that carries an Origin header (web pages, other extensions).
+- Not available: the `Browser` domain (except version and downloads), creating browser contexts, clearing cookies, and pages the extension may not touch (`edge://`, other extensions, the Web Store).
+- Downloads started by a tab of the session land in the browser's download folder first and are then moved to `--dir`; downloads of the user's other tabs are left alone. If the browser asks where to save each file, that dialog appears.
+- The extension needs Developer mode because it is not published in a store. `edgectl bridge install` after a plugin update refreshes the host; a changed extension needs a click on Reload in the extensions page.
 
 ### Profile data that some sites need
 
@@ -94,3 +120,6 @@ Token capture inside a script follows the same pattern as `edgectl token`: regis
 | `~/.edge-pilot/sessions/NAME.tokens.json` | Captured headers, mode 600, deleted by `stop` |
 | `~/.edge-pilot/profiles/NAME/` | Persistent profile; delete the folder to forget its login |
 | `<tmp>/edge-pilot-clone-*` | Clone and fresh user data dirs, deleted by `stop` or `gc` |
+| `~/.edge-pilot/extension/` | The bridge extension to load with "Load unpacked" |
+| `~/.edge-pilot/bridge/` | Native messaging host and its manifest |
+| `~/.edge-pilot/bridges/PROFILE_ID.json` | One record per connected browser profile (control port, account), removed when the profile closes |

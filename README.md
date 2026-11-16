@@ -2,7 +2,7 @@
 
 Claude Code plugin that lets Claude drive Microsoft Edge (or Chrome) with your real logins, on Windows, Linux and macOS. It ships:
 
-- `edgectl`, a dependency-free Node CLI (on the Bash tool's PATH while the plugin is enabled): sessions on a clone of a real profile or on a persistent automation profile, token capture, in-page `fetch`, network recording, screenshots, PDF, downloads, cookies, and a read-only guard;
+- `edgectl`, a dependency-free Node CLI (on the Bash tool's PATH while the plugin is enabled): sessions on a clone of a real profile, on a persistent automation profile, or on the user's running browser itself (real mode, through the bundled bridge extension); token capture, in-page `fetch`, network recording, screenshots, PDF, downloads, cookies, and a read-only guard;
 - the `edge-pilot:browser` skill, which tells Claude when to use which method, the safety rules, and recipes for Outlook, Teams, SharePoint/OneDrive, Jira/Confluence, Power BI, WhatsApp Web and Power Automate.
 
 UI work (snapshot, click, fill) goes through [agent-browser](https://www.npmjs.com/package/agent-browser) attached to the same browser via `edgectl ab ...`.
@@ -39,9 +39,19 @@ edgectl ab snapshot -i
 edgectl stop work
 ```
 
+### Real mode: drive the running browser
+
+The bridge extension lets edgectl work in a window of the user's own Edge profile, with every login it has (MFA and SSO included). Set it up once:
+
+```bash
+edgectl bridge install --open
+# in each Edge profile: edge://extensions, Developer mode on, "Load unpacked", pick ~/.edge-pilot/extension
+edgectl start s1 --mode real --profile you@company.com
+```
+
 ### Windows: one-time login
 
-Edge on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Create a persistent automation profile once per account:
+Edge on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Use real mode above, or create a headless persistent automation profile once per account:
 
 ```powershell
 edgectl login work --for "Profile 1" --url https://outlook.office.com/mail/
@@ -57,6 +67,7 @@ From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactl
 |---|---|
 | `.claude-plugin/marketplace.json` | Marketplace with one plugin |
 | `plugins/edge-pilot/bin/edgectl` | CLI entry (`edgectl.cmd` for cmd and PowerShell) |
-| `plugins/edge-pilot/lib/` | CDP client, sessions, read-only guard, commands |
+| `plugins/edge-pilot/lib/` | CDP client, sessions, read-only guard, commands, bridge host |
+| `plugins/edge-pilot/extension/` | Bridge extension for real mode (Manifest V3, chrome.debugger) |
 | `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |
-| `tests/smoke.mjs` | End-to-end test against a local site: `node tests/smoke.mjs` |
+| `tests/smoke.mjs` | End-to-end test against a local site, in fresh mode and in real mode: `node tests/smoke.mjs` |

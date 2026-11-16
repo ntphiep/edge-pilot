@@ -1,11 +1,13 @@
 // Named browser sessions: launch a CDP-enabled browser on a clone of a real profile, on a persistent
-// automation profile, or on a fresh profile; record it under ~/.edge-pilot/sessions; stop and clean up.
+// automation profile, or on a fresh profile, or open a window of the user's running browser through the
+// edge-pilot bridge extension (real mode); record it under ~/.edge-pilot/sessions; stop and clean up.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { browserInfo, browserVersion, resolveProfile, pilotHome, slug, IS_WIN, IS_MAC } from './platform.mjs';
 import { CDP, httpJson, sleep } from './cdp.mjs';
+import { findBridge, openScope, closeScope, readonlyScope, listBridges, matchBridge, bridgeSetupHelp } from './bridge.mjs';
 
 const SESS_DIR = () => path.join(pilotHome(), 'sessions');
 const PROFILES_DIR = () => path.join(pilotHome(), 'profiles');
@@ -172,22 +174,28 @@ export async function start(name, o = {}) {
   let userDataDir; let profileDir = 'Default'; let profile = null; const warnings = [];
 
   if (o.persist) mode = 'persist';
+  if (mode === 'real') return startReal(name, b, o, warnings);
   if (mode === 'auto' || mode === 'clone') {
     profile = resolveProfile(b.data, o.profile);
     if (!profile) throw new PilotError('NO_PROFILE', `no profile in ${b.data}; use --mode fresh or --persist <name>`);
     profileDir = profile.dir;
     const linked = persistentFor(b.name, profile);
     const abe = appBoundEncryption(b.data);
+    const bridged = mode === 'auto' && abe && !linked ? await bridgeFor(b.name, profile) : null;
     if (mode === 'auto' && linked && abe) {
       mode = 'persist'; o.persist = linked.name;
       warnings.push(`using persistent profile "${linked.name}" linked to "${profile.dir}" (Windows app-bound cookies cannot be cloned)`);
+    } else if (bridged) {
+      warnings.push(`using the running ${b.name} profile "${profile.dir}" through the edge-pilot bridge (a window of your browser)`);
+      return startReal(name, b, { ...o, profile: profile.account || profile.dir, launch: false }, warnings);
     } else if (mode === 'auto' && abe) {
       throw new PilotError('APP_BOUND', [
-        `${b.name} on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out.`,
-        'One-time setup of a persistent automation profile linked to this profile:',
-        `  edgectl login ${slug(profile.name || profile.dir)} --for "${profile.dir}" --url <site to log in to>`,
-        `  (log in inside the window, MFA included, then: edgectl stop ${slug(profile.name || profile.dir)})`,
-        `After that, "edgectl start ${name} --profile \"${profile.dir}\"" opens that persistent profile automatically.`,
+        `${b.name} on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Either:`,
+        `  a) drive the real ${b.name} window with its logins (no login needed): install the bridge once,`,
+        '     edgectl bridge install, load the extension in that profile, then: edgectl start ' + name + ` --mode real --profile "${profile.dir}"`,
+        '  b) a headless persistent profile linked to this one (log in once, MFA included):',
+        `     edgectl login ${slug(profile.name || profile.dir)} --for "${profile.dir}" --url <site to log in to>`,
+        `     then edgectl stop ${slug(profile.name || profile.dir)}; later "edgectl start ${name} --profile \"${profile.dir}\"" uses it.`,
         'Use --mode clone to copy anyway (local storage only), or --mode fresh for an empty profile.',
       ].join('\n'));
     } else {
@@ -197,14 +205,19 @@ export async function start(name, o = {}) {
       catch (e) { fs.rmSync(userDataDir, { recursive: true, force: true }); throw e; }
       if (r.cookieLocked) {
         fs.rmSync(userDataDir, { recursive: true, force: true }); userDataDir = null;
+        const viaBridge = mode === 'auto' && !linked ? await bridgeFor(b.name, profile) : null;
         if (mode === 'auto' && linked) {
           mode = 'persist'; o.persist = linked.name;
           warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; using linked persistent profile "${linked.name}"`);
+        } else if (viaBridge) {
+          warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; using that browser through the edge-pilot bridge`);
+          return startReal(name, b, { ...o, profile: profile.account || profile.dir, launch: false }, warnings);
         } else {
           throw new PilotError('SOURCE_LOCKED', [
             `the running ${b.name} locks the cookie database of profile "${profile.dir}".`,
             `Close every ${b.name} window and retry, or set up a persistent profile once:`,
             `  edgectl login ${slug(profile.name || profile.dir)} --for "${profile.dir}" --url <site>`,
+            `or drive the running ${b.name} itself: edgectl start ${name} --mode real (needs the bridge, see: edgectl bridge install)`,
           ].join('\n'));
         }
       } else {
@@ -225,7 +238,7 @@ export async function start(name, o = {}) {
   if (mode === 'fresh') {
     userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
   }
-  if (!userDataDir) throw new PilotError('BAD_MODE', `unknown mode "${mode}" (auto, clone, persist, fresh)`);
+  if (!userDataDir) throw new PilotError('BAD_MODE', `unknown mode "${mode}" (auto, clone, persist, fresh, real)`);
 
   fs.rmSync(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
   const args = [
@@ -257,6 +270,37 @@ export async function start(name, o = {}) {
     cdp: `http://127.0.0.1:${port}`, startedAt: new Date().toISOString(), warnings,
   };
   for (let i = 0; i < 40 && !(await alive(s)); i++) await sleep(250);
+  writeSession(s);
+  return s;
+}
+
+// A connected bridge for this real profile, if any (never launches the browser).
+async function bridgeFor(browser, profile) {
+  const hit = matchBridge(await listBridges(), browser, profile.dir, profile);
+  return hit === 'ambiguous' ? null : hit;
+}
+
+// Real mode: a window of the user's running browser (or all its tabs with allTabs), driven through the bridge
+// extension. Nothing is launched or copied; stop closes the window.
+async function startReal(name, b, o, warnings) {
+  let found;
+  try { found = await findBridge({ browser: b.name, profile: o.profile, launch: o.launch !== false }); }
+  catch (e) { throw new PilotError(e.code || 'NO_BRIDGE', e.message || bridgeSetupHelp(b.name)); }
+  const { bridge, profile, marker } = found;
+  const sc = await openScope(bridge, { name, allTabs: !!o.allTabs, url: o.url, adoptUrl: marker });
+  if (o.readonly) {
+    try { await readonlyScope(bridge, name, o.allow || []); }
+    catch (e) { await closeScope(bridge, name).catch(() => {}); throw new PilotError('GUARD_FAILED', e.message); }
+    if (sc.all) warnings.push('read-only mode covers every tab of the profile, your own browsing included');
+  }
+  const s = {
+    name, browser: b.name, mode: 'real', headed: true, readonly: !!o.readonly,
+    profile: { dir: profile?.dir, name: profile?.name, account: bridge.email || profile?.account },
+    scope: sc.all ? 'all-tabs' : 'window', windowId: sc.windowId,
+    bridge: { pid: bridge.pid, port: bridge.port, profileId: bridge.profileId },
+    userDataDir: null, ephemeral: false, pid: null, port: sc.port,
+    cdp: `http://127.0.0.1:${sc.port}/${sc.token}`, startedAt: new Date().toISOString(), warnings,
+  };
   writeSession(s);
   return s;
 }

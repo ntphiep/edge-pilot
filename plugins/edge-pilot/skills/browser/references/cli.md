@@ -16,16 +16,20 @@ All commands print JSON on stdout (except `fetch`, which prints the response bod
 | `login NAME [--for PROFILE] [--url URL]` | Open a headed window on the persistent profile NAME so the user can log in. `--for` links it to a real profile, so `start --profile PROFILE` picks it (Windows) |
 | `import NAME --profile PROFILE [--full]` | Copy a real profile into persistent profile NAME (the browser must be closed; on Windows cookies do not carry over) |
 | `persist` | Persistent profiles and what they are linked to |
+| `bridge install [--browser edge\|chrome] [--open]` | Copy the bridge extension to `~/.edge-pilot/extension` and register its native messaging host (registry on Windows, `NativeMessagingHosts` folder elsewhere). `--open` opens the extensions page. The user then loads the extension once per profile |
+| `bridge status` | Connected browser profiles (account, browser version, open scopes) |
+| `bridge uninstall` | Remove the host registration and the copied files; the extension is removed from the extensions page by hand |
 
 `start` options:
 
 | Option | Meaning |
 |---|---|
 | `--profile P` | Real profile by dir, account email or display name (partial match allowed when unique). Default: `Default` |
-| `--mode auto\|clone\|persist\|fresh` | `auto` (default): clone, or the linked persistent profile where cloning cannot carry cookies (Windows) |
+| `--mode auto\|clone\|persist\|fresh\|real` | `auto` (default): clone; where cloning cannot carry cookies (Windows, or a locked cookie file) the linked persistent profile, else the connected bridge of that profile. `real`: a new window of the user's running browser through the bridge extension |
+| `--all-tabs` | With `--mode real`: the session reaches every tab of that profile instead of its own window (to work on a tab the user already opened) |
 | `--persist NAME` | Use persistent profile NAME (`~/.edge-pilot/profiles/NAME`) |
 | `--headed` | Show the window (login, debugging). Default headless |
-| `--readonly [--allow RE]...` | Start the guard that fails non-GET requests except URLs matching an `--allow` regex. Log: `~/.edge-pilot/sessions/NAME.guard.log` |
+| `--readonly [--allow RE]...` | Start the guard that fails non-GET requests except URLs matching an `--allow` regex. Log: `~/.edge-pilot/sessions/NAME.guard.log`. In real mode the browser enforces it (extension rules, no log), and `--allow` must be a regex the browser accepts (RE2) |
 | `--url URL` | First page |
 | `--include ENTRY` | Extra profile entries to clone, comma separated or repeated (`IndexedDB`, `"Service Worker"`) |
 | `--full` | Clone the whole profile except caches, history and extensions |

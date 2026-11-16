@@ -45,7 +45,9 @@ export function browserInfo(name = 'edge') {
   const o = b[osKey()];
   const envExe = process.env.EDGE_PILOT_BROWSER_EXE;
   const exe = envExe || o.exe.map(which).find(Boolean) || null;
-  const data = process.env.EDGE_PILOT_USER_DATA || o.data;
+  // Chromium keeps its profiles apart from Google Chrome
+  const chromium = name === 'chrome' && osKey() === 'linux' && exe && /chromium/.test(path.basename(exe));
+  const data = process.env.EDGE_PILOT_USER_DATA || (chromium ? path.join(HOME, '.config', 'chromium') : o.data);
   return { name, exe, data };
 }
 

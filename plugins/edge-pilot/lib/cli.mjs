@@ -12,10 +12,11 @@ import {
 } from './session.mjs';
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
+import { installBridge, uninstallBridge, listBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
-const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep']);
+const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'open']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
 const SHORT = { s: 'session', X: 'method', H: 'H', d: 'data', o: 'out', h: 'help' };
 
@@ -134,14 +135,18 @@ cmds.help = () => out(`edgectl ${VERSION}: drive Edge/Chrome over CDP with your 
 Sessions
   doctor                              browser, profiles, sessions, agent-browser
   profiles                            real profiles with their signed-in account
-  start [name] [--profile P] [--mode auto|clone|persist|fresh] [--persist NAME]
+  start [name] [--profile P] [--mode auto|clone|persist|fresh|real] [--persist NAME]
         [--headed] [--readonly [--allow RE]...] [--url U] [--include ENTRY]... [--full]
         [--browser edge|chrome] [--port N] [--arg FLAG]... [--ua STRING|keep]
+        --mode real: a window of your running browser with its logins (bridge extension);
+        add --all-tabs to reach every tab of that profile instead of one window
   ls | stop [name|--all] | gc | cdp [-s name]
   login NAME [--for PROFILE] [--url U]  headed persistent profile, log in once (MFA etc.);
                                       --for links it to a real profile (needed on Windows)
   import NAME --profile P [--full]    seed a persistent profile from a real one (browser closed)
   persist                             list persistent profiles
+  bridge install [--browser edge|chrome] [--open] | bridge status | bridge uninstall
+                                      bridge extension for --mode real (load it once per profile)
 
 Page work (-s NAME picks the session; default: the only running one)
   tabs | open URL [--new] [--wait load|domcontentloaded|none|MS] | close-tab [--tab T]
@@ -170,6 +175,7 @@ cmds.doctor = async () => {
   res.sessions = [];
   for (const s of listSessions()) res.sessions.push({ name: s.name, mode: s.mode, profile: s.profile, cdp: s.cdp, alive: await alive(s) });
   res.persistent = listPersistent().map((p) => p.name);
+  res.bridges = (await listBridges()).map((b) => ({ browser: b.browser, account: b.email, product: b.product, ext: b.extVersion, host: b.hostVersion }));
   out(res);
 };
 
@@ -186,8 +192,10 @@ cmds.start = async (pos, opt) => {
     profile: opt.profile, mode: opt.mode, persist: opt.persist, headed: opt.headed, url: opt.url,
     include: (opt.include || []).flatMap((x) => x.split(',')), full: opt.full, browser: opt.browser,
     port: opt.port, args: opt.arg, readonly: opt.readonly, windowSize: opt['window-size'], ua: opt.ua,
+    allTabs: opt['all-tabs'], allow: opt.allow,
   });
-  if (opt.readonly && !s.reused) {
+  // Real mode: the browser enforces read-only itself (extension rules), no guard process needed.
+  if (opt.readonly && !s.reused && s.mode !== 'real') {
     fs.rmSync(guardLog(s.name), { force: true });
     const g = spawn(process.execPath, [SELF, '_guard', s.name, ...(opt.allow || []).flatMap((a) => ['--allow', a])],
       { detached: true, stdio: 'ignore', windowsHide: true });
@@ -230,10 +238,33 @@ cmds.import = async (pos, opt) => {
 
 cmds.persist = async () => out(listPersistent());
 
+cmds.bridge = async (pos, opt) => {
+  const sub = pos[0] || 'status';
+  const browsers = opt.browser ? [opt.browser] : ['edge', 'chrome'];
+  if (sub === 'install') {
+    const r = installBridge({ browsers });
+    const b = browserInfo(opt.browser || 'edge');
+    const page = b.name === 'chrome' ? 'chrome://extensions' : 'edge://extensions';
+    if (opt.open && b.exe) {
+      const child = spawn(b.exe, [page], { detached: true, stdio: 'ignore' }); child.on('error', () => {}); child.unref();
+    }
+    out({ ...r, next: [
+      `in each ${b.name} profile to drive: open ${page}, turn on Developer mode, click "Load unpacked", pick ${r.extensionDir}`,
+      'the extension then connects whenever that profile is open: edgectl bridge status',
+      'use it with: edgectl start <name> --mode real [--profile <account>]',
+    ] });
+  } else if (sub === 'status') {
+    const bridges = await listBridges();
+    out({ extensionDir: extensionDir(), extensionId: EXTENSION_ID, connected: bridges });
+  } else if (sub === 'uninstall') {
+    out(uninstallBridge({ browsers }));
+  } else throw new PilotError('USAGE', 'usage: edgectl bridge install|status|uninstall [--browser edge|chrome]');
+};
+
 cmds.ls = async () => {
   const res = [];
   for (const s of listSessions()) {
-    res.push({ name: s.name, alive: await alive(s), mode: s.mode, profile: s.profile?.account || s.profile?.dir, cdp: s.cdp, headed: s.headed, readonly: s.readonly });
+    res.push({ name: s.name, alive: await alive(s), mode: s.mode, profile: s.profile?.account || s.profile?.dir, cdp: s.cdp, headed: s.headed, readonly: s.readonly, ...(s.scope ? { scope: s.scope } : {}) });
   }
   out(res);
 };
@@ -254,7 +285,7 @@ cmds.gc = async () => out(await gc());
 cmds.cdp = async (pos, opt) => {
   const s = await pickSession(pos[0] || opt.session);
   const c = await CDP.connect(s.cdp); const ws = c.version.webSocketDebuggerUrl; c.close();
-  out({ name: s.name, cdp: s.cdp, port: s.port, ws, playwright: `chromium.connect_over_cdp("${s.cdp}")`, agentBrowser: `agent-browser --cdp ${s.port} ...` });
+  out({ name: s.name, cdp: s.cdp, port: s.port, ws, playwright: `chromium.connect_over_cdp("${s.mode === 'real' ? ws : s.cdp}")`, agentBrowser: `agent-browser --cdp ${s.mode === 'real' ? ws : s.port} ...` });
 };
 
 cmds.tabs = (pos, opt) => withSession(opt, async (s, c) => {
@@ -372,10 +403,15 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
 async function watchNetwork(c, page, { allTabs = false, enableParams = {} } = {}) {
   const sessions = new Set([page.sessionId]);
   const enable = (sid) => c.send('Network.enable', enableParams, sid).catch(() => {});
-  const autoAttach = (sid) => c.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid).catch(() => {});
+  // New workers wait until Network is on in them, so their first requests are seen too.
+  const autoAttach = (sid) => c.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sid).catch(() => {});
+  const resume = (sid) => c.send('Runtime.runIfWaitingForDebugger', {}, sid).catch(() => {});
   const offAttach = c.on((m, e, sid) => {
     if (m === 'Target.attachedToTarget' && (sessions.has(sid) || (allTabs && !sid)) && !sessions.has(e.sessionId)) {
-      sessions.add(e.sessionId); enable(e.sessionId); autoAttach(e.sessionId);
+      sessions.add(e.sessionId);
+      Promise.all([enable(e.sessionId), autoAttach(e.sessionId)]).then(() => resume(e.sessionId));
+    } else if (m === 'Target.attachedToTarget' && e.waitingForDebugger && !sessions.has(e.sessionId)) {
+      resume(e.sessionId); // a target this watcher does not follow must not stay paused
     }
   });
   await enable(page.sessionId); await autoAttach(page.sessionId);
@@ -575,10 +611,12 @@ cmds.ab = async (pos, opt, raw) => {
   const rest = raw.filter((a, i) => !(a === '-s' || a === '--session' || raw[i - 1] === '-s' || raw[i - 1] === '--session'));
   const env = { ...process.env, AGENT_BROWSER_SESSION: process.env.AGENT_BROWSER_SESSION || abSession(s) };
   const c = await CDP.connect(s.cdp);
+  // real mode endpoints need their token, which only the WebSocket URL carries
+  const cdpArg = s.mode === 'real' ? c.version.webSocketDebuggerUrl : String(s.port);
   try {
     let pages = await c.pages();
     const cur = pages.find((p) => p.targetId === s.tab);
-    const tabs = cur ? abTabs(s.port, env) : null;
+    const tabs = cur ? abTabs(cdpArg, env) : null;
     if (tabs) {
       // CDP target order is not stable and agent-browser titles can lag, so tabs are matched by URL;
       // several tabs on the same URL are matched by rank.
@@ -587,14 +625,14 @@ cmds.ab = async (pos, opt, raw) => {
       const dupTabs = tabs.filter((t) => same(t, cur));
       const want = dupTabs[dupPages.findIndex((p) => p.targetId === cur.targetId)] || dupTabs[0];
       if (want && !want.active && !(dupTabs.length > 1 && dupTabs.some((t) => t.active))) {
-        agentBrowser(['--cdp', String(s.port), 'tab', want.tabId], env, false);
+        agentBrowser(['--cdp', cdpArg, 'tab', want.tabId], env, false);
       }
     }
-    const r = agentBrowser(['--cdp', String(s.port), ...rest], env, true);
+    const r = agentBrowser(['--cdp', cdpArg, ...rest], env, true);
     if (r.error) throw new PilotError('NO_AGENT_BROWSER', 'agent-browser not found; install it with: npm i -g agent-browser');
     process.exitCode = r.status ?? 1;
     pages = await c.pages();
-    const active = (abTabs(s.port, env) || []).find((t) => t.active);
+    const active = (abTabs(cdpArg, env) || []).find((t) => t.active);
     if (active) {
       const curNow = pages.find((p) => p.targetId === s.tab);
       const match = pages.filter((p) => p.url === active.url);

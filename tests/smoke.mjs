@@ -1,37 +1,44 @@
 // End-to-end smoke test of edgectl against a local test site. Needs Edge (or EDGE_PILOT_BROWSER_EXE) and Node 22+.
-// Usage: node tests/smoke.mjs [--browser chrome]
+// Runs every check on a fresh headless session, then again in real mode through the bridge extension, loaded into
+// a throwaway headless browser profile (skipped with --no-real or when the browser refuses --load-extension).
+// Usage: node tests/smoke.mjs [--browser chrome] [--no-real]
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const EDGECTL = path.join(ROOT, 'plugins', 'edge-pilot', 'bin', 'edgectl');
 const browser = process.argv.includes('--browser') ? process.argv[process.argv.indexOf('--browser') + 1] : 'edge';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-pilot-smoke-'));
-const S = `smoke${process.pid}`;
-const RO = `smokero${process.pid}`;
+const noReal = process.argv.includes('--no-real');
 
 const PAGE = `<!doctype html><title>Smoke</title><h1 id="h">hello</h1>
 <a id="dl" href="/file.txt" download>download</a>
-<script>fetch('/api/data', { headers: { Authorization: 'Bearer test-token-1234567890' } });</script>`;
+<script>fetch('/api/data', { headers: { Authorization: 'Bearer test-token-1234567890' } });
+new Worker('/worker.js');</script>`;
+// Web apps such as Teams call their APIs from workers; token capture must see those requests too.
+const WORKER = `fetch('/api/worker', { headers: { Authorization: 'Bearer worker-token-0987654321' } });`;
 
 const server = http.createServer((req, res) => {
   if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.setHeader('set-cookie', 'sid=abc; Path=/'); return res.end(PAGE); }
   if (req.url === '/api/data') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || null, method: req.method })); }
+  if (req.url === '/worker.js') { res.setHeader('content-type', 'text/javascript'); return res.end(WORKER); }
+  if (req.url === '/api/worker') { res.setHeader('content-type', 'application/json'); return res.end('{"worker":true}'); }
   if (req.url === '/file.txt') { res.setHeader('content-disposition', 'attachment; filename="file.txt"'); return res.end('file body'); }
   res.statusCode = 404; res.end('no');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const BASE = `http://127.0.0.1:${server.address().port}`;
 
+let ENV = process.env;
 function run(args, { allowFail = false } = {}) {
   // async server in this process: run edgectl in a child and wait without blocking the event loop
   return new Promise((resolve) => {
     import('node:child_process').then(({ execFile }) => {
-      execFile(process.execPath, [EDGECTL, ...args], { encoding: 'utf8', maxBuffer: 1 << 26 }, (err, stdout, stderr) => {
+      execFile(process.execPath, [EDGECTL, ...args], { encoding: 'utf8', maxBuffer: 1 << 26, env: ENV }, (err, stdout, stderr) => {
         if (err && !allowFail) { console.error(`FAIL edgectl ${args.join(' ')}\n${stderr}`); }
         resolve({ ok: !err, stdout, stderr });
       });
@@ -45,48 +52,105 @@ function check(name, cond, detail = '') {
   if (!cond) failures++;
 }
 
-try {
-  const st = json(await run(['start', S, '--mode', 'fresh', '--browser', browser]));
-  check('start fresh session', st.port > 0, JSON.stringify(st));
-  const op = json(await run(['open', `${BASE}/`, '-s', S]));
-  check('open page', op.title === 'Smoke', JSON.stringify(op));
-  check('eval', (await run(['eval', 'document.getElementById("h").textContent', '-s', S])).stdout.trim() === 'hello');
-  const tk = json(await run(['token', '--url', `${BASE}/`, '--match', '/api/data', '--save', 'api', '-s', S, '--timeout', '20']));
-  check('token capture', tk.key === 'api' && tk.headers.authorization.startsWith('Bearer tes'), JSON.stringify(tk));
-  const f = await run(['fetch', `${BASE}/api/data`, '--token', 'api', '-s', S]);
-  check('fetch with token', JSON.parse(f.stdout).auth === 'Bearer test-token-1234567890', f.stdout);
-  const fp = await run(['fetch', `${BASE}/api/data`, '-d', 'x', '-s', S]);
-  check('fetch POST', JSON.parse(fp.stdout).method === 'POST', fp.stdout);
-  const ck = json(await run(['cookies', '-s', S]));
-  check('cookies', ck.some((c) => c.name === 'sid'), JSON.stringify(ck));
-  const nt = await run(['net', '--url', `${BASE}/`, '--seconds', '3', '--match', 'api/data', '-s', S]);
-  check('net records API call', nt.stdout.includes('/api/data'), nt.stdout);
-  const shot = json(await run(['shot', path.join(TMP, 'a.png'), '--full', '-s', S]));
-  check('screenshot', fs.statSync(shot.out).size > 1000);
-  const pdf = json(await run(['pdf', path.join(TMP, 'a.pdf'), '-s', S]));
-  check('pdf', fs.readFileSync(pdf.out).subarray(0, 4).toString() === '%PDF');
-  const dl = json(await run(['download', '--click', '#dl', '--dir', TMP, '-s', S, '--timeout', '30']));
-  check('download by click', fs.readFileSync(dl.out, 'utf8') === 'file body', JSON.stringify(dl));
-  const ab = spawnSync(process.execPath, [EDGECTL, 'doctor'], { encoding: 'utf8' });
-  if (/agent-browser \d/.test(ab.stdout)) {
-    const snap = await run(['ab', '-s', S, 'snapshot', '-i']);
-    check('agent-browser snapshot on session', snap.stdout.includes('download'), snap.stdout + snap.stderr);
-  } else console.log('skip agent-browser (not installed)');
+async function suite(mode) {
+  const S = `smoke${mode}${process.pid}`;
+  const RO = `smokero${mode}${process.pid}`;
+  const ck = (name, cond, detail) => check(`[${mode}] ${name}`, cond, detail);
+  try {
+    const st = json(await run(['start', S, '--mode', mode, '--browser', browser]));
+    ck('start session', st.port > 0, JSON.stringify(st));
+    const op = json(await run(['open', `${BASE}/`, '-s', S]));
+    ck('open page', op.title === 'Smoke', JSON.stringify(op));
+    ck('eval', (await run(['eval', 'document.getElementById("h").textContent', '-s', S])).stdout.trim() === 'hello');
+    const tk = json(await run(['token', '--url', `${BASE}/`, '--match', '/api/data', '--save', 'api', '-s', S, '--timeout', '20']));
+    ck('token capture', tk.key === 'api' && tk.headers.authorization.startsWith('Bearer tes'), JSON.stringify(tk));
+    const wk = json(await run(['token', '--url', `${BASE}/`, '--match', '/api/worker', '--save', 'wk', '-s', S, '--timeout', '20']));
+    ck('token capture from a web worker', wk.key === 'wk' && wk.headers.authorization.startsWith('Bearer wor'), JSON.stringify(wk));
+    const f = await run(['fetch', `${BASE}/api/data`, '--token', 'api', '-s', S]);
+    ck('fetch with token', JSON.parse(f.stdout).auth === 'Bearer test-token-1234567890', f.stdout);
+    const fp = await run(['fetch', `${BASE}/api/data`, '-d', 'x', '-s', S]);
+    ck('fetch POST', JSON.parse(fp.stdout).method === 'POST', fp.stdout);
+    const cookies = json(await run(['cookies', '-s', S]));
+    ck('cookies', cookies.some((c) => c.name === 'sid'), JSON.stringify(cookies));
+    const nt = await run(['net', '--url', `${BASE}/`, '--seconds', '3', '--match', 'api/data', '-s', S]);
+    ck('net records API call', nt.stdout.includes('/api/data'), nt.stdout);
+    const shot = json(await run(['shot', path.join(TMP, `${mode}.png`), '--full', '-s', S]));
+    ck('screenshot', fs.statSync(shot.out).size > 1000);
+    const pdf = json(await run(['pdf', path.join(TMP, `${mode}.pdf`), '-s', S]));
+    ck('pdf', fs.readFileSync(pdf.out).subarray(0, 4).toString() === '%PDF');
+    const dlDir = path.join(TMP, `dl-${mode}`);
+    const dl = json(await run(['download', '--click', '#dl', '--dir', dlDir, '-s', S, '--timeout', '30']));
+    ck('download by click', fs.readFileSync(dl.out, 'utf8') === 'file body', JSON.stringify(dl));
+    const ab = spawnSync(process.execPath, [EDGECTL, 'doctor'], { encoding: 'utf8', env: ENV });
+    if (/agent-browser \d/.test(ab.stdout)) {
+      const snap = await run(['ab', '-s', S, 'snapshot', '-i']);
+      ck('agent-browser snapshot on session', snap.stdout.includes('download'), snap.stdout + snap.stderr);
+    } else console.log('skip agent-browser (not installed)');
 
-  json(await run(['start', RO, '--mode', 'fresh', '--readonly', '--browser', browser]));
-  await run(['open', `${BASE}/`, '-s', RO]);
-  const post = await run(['eval', 'fetch("/api/data",{method:"POST"}).then(r=>"passed").catch(()=>"blocked")', '-s', RO]);
-  check('read-only guard blocks POST', post.stdout.trim() === 'blocked', post.stdout);
-  const get = await run(['eval', 'fetch("/api/data").then(r=>r.status)', '-s', RO]);
-  check('read-only guard lets GET through', get.stdout.trim() === '200', get.stdout);
-  const fr = await run(['fetch', `${BASE}/api/data`, '-d', 'x', '-s', RO], { allowFail: true });
-  check('read-only fetch POST refused', /READONLY/.test(fr.stderr), fr.stderr);
+    json(await run(['start', RO, '--mode', mode, '--readonly', '--browser', browser]));
+    await run(['open', `${BASE}/`, '-s', RO]);
+    const post = await run(['eval', 'fetch("/api/data",{method:"POST"}).then(r=>"passed").catch(()=>"blocked")', '-s', RO]);
+    ck('read-only guard blocks POST', post.stdout.trim() === 'blocked', post.stdout);
+    const get = await run(['eval', 'fetch("/api/data").then(r=>r.status)', '-s', RO]);
+    ck('read-only guard lets GET through', get.stdout.trim() === '200', get.stdout);
+    const fr = await run(['fetch', `${BASE}/api/data`, '-d', 'x', '-s', RO], { allowFail: true });
+    ck('read-only fetch POST refused', /READONLY/.test(fr.stderr), fr.stderr);
+    if (mode === 'real') {
+      json(await run(['open', `${BASE}/`, '--new', '-s', RO]));
+      const nt = await run(['eval', 'fetch("/api/data",{method:"POST"}).then(r=>"passed").catch(()=>"blocked")', '-s', RO]);
+      ck('read-only covers a new tab of the window', nt.stdout.trim() === 'blocked', nt.stdout);
+      const ro = json(await run(['ls'])).find((x) => x.name === RO);
+      const port = new URL(ro.cdp).port;
+      const bare = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.status);
+      ck('endpoint refuses requests without the token', bare === 404, String(bare));
+      const web = await fetch(`${ro.cdp}/json/version`, { headers: { origin: 'https://example.com' } }).then((r) => r.status);
+      ck('endpoint refuses web origins', web === 403, String(web));
+      const other = (await run(['eval', 'fetch("/api/data",{method:"POST"}).then(r=>"passed").catch(()=>"blocked")', '-s', S])).stdout.trim();
+      ck('guard of one window leaves the other window alone', other === 'passed', other);
+    }
+  } catch (e) {
+    ck('suite ran to the end', false, e.message);
+  } finally {
+    for (const n of [S, RO]) await run(['stop', n], { allowFail: true });
+    const left = (await run(['ls'])).stdout;
+    ck('sessions stopped', !left.includes(S) && !left.includes(RO), left);
+  }
+}
+
+// A throwaway headless browser with the bridge extension loaded, and an EDGE_PILOT_HOME of its own.
+async function realBrowser() {
+  const home = path.join(TMP, 'home'); const udd = path.join(TMP, 'udd');
+  fs.mkdirSync(udd, { recursive: true });
+  ENV = { ...process.env, EDGE_PILOT_HOME: home, EDGE_PILOT_USER_DATA: udd };
+  const inst = await run(['bridge', 'install', '--browser', browser]);
+  if (!inst.ok) return null;
+  const st = spawnSync(process.execPath, [EDGECTL, 'doctor'], { encoding: 'utf8', env: ENV });
+  const exe = JSON.parse(st.stdout).browsers[browser].exe;
+  const child = spawn(exe, [`--user-data-dir=${udd}`, `--load-extension=${path.join(home, 'extension')}`,
+    '--disable-features=DisableLoadExtensionCommandLineSwitch', '--no-first-run', '--no-default-browser-check',
+    '--headless=new', 'about:blank'], { env: ENV, stdio: 'ignore', detached: !process.platform.startsWith('win') });
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const b = JSON.parse((await run(['bridge', 'status'])).stdout).connected;
+    if (b.length) return child;
+  }
+  child.kill();
+  return null;
+}
+
+let realChild = null;
+try {
+  await suite('fresh');
+  if (!noReal) {
+    realChild = await realBrowser();
+    if (realChild) await suite('real');
+    else console.log('skip real mode (the browser did not load the bridge extension)');
+  }
 } finally {
-  for (const n of [S, RO]) await run(['stop', n], { allowFail: true });
-  const left = (await run(['ls'])).stdout;
-  check('sessions stopped', !left.includes(S) && !left.includes(RO), left);
+  if (realChild) { try { process.kill(process.platform.startsWith('win') ? realChild.pid : -realChild.pid); } catch { realChild.kill(); } }
   server.close();
-  fs.rmSync(TMP, { recursive: true, force: true });
+  await new Promise((r) => setTimeout(r, 1000));
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
   console.log(failures ? `${failures} check(s) failed` : 'all checks passed');
   process.exit(failures ? 1 : 0);
 }
