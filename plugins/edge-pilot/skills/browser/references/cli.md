@@ -25,7 +25,7 @@ All commands print JSON on stdout (except `fetch`, which prints the response bod
 | Option | Meaning |
 |---|---|
 | `--profile P` | Real profile by dir, account email or display name (partial match allowed when unique). Default: `Default` |
-| `--mode auto\|clone\|persist\|fresh\|real` | `auto` (default): clone; where cloning cannot carry cookies (Windows, or a locked cookie file) the linked persistent profile, else the connected bridge of that profile. `real`: a new window of the user's running browser through the bridge extension |
+| `--mode auto\|clone\|persist\|fresh\|real` | `auto` (default): clone; on Windows a headless clone whose cookies are copied from the running profile through its bridge, else the linked persistent profile; with a locked cookie file (Linux, macOS) the linked persistent profile, else the bridge in real mode. `real`: a new window of the user's running browser through the bridge extension |
 | `--all-tabs` | With `--mode real`: the session reaches every tab of that profile instead of its own window (to work on a tab the user already opened) |
 | `--persist NAME` | Use persistent profile NAME (`~/.edge-pilot/profiles/NAME`) |
 | `--headed` | Show the window (login, debugging). Default headless |

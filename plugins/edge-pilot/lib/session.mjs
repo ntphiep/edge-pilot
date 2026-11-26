@@ -94,14 +94,14 @@ function copyEntry(src, dst, problems) {
 }
 
 // Copy the login state of one real profile into a new user data dir.
-export function cloneProfile({ sourceData, profileDir, targetData, include = [], full = false, targetProfileDir = profileDir }) {
+export function cloneProfile({ sourceData, profileDir, targetData, include = [], full = false, targetProfileDir = profileDir, skip = [] }) {
   const problems = [];
   ensureDir(path.join(targetData, targetProfileDir));
   copyEntry(path.join(sourceData, 'Local State'), path.join(targetData, 'Local State'), problems);
   const src = path.join(sourceData, profileDir);
-  const entries = full
+  const entries = (full
     ? fs.readdirSync(src).filter((e) => !FULL_SKIP.has(e) && !SKIP_NAMES.has(e))
-    : [...CLONE_BASE, ...include];
+    : [...CLONE_BASE, ...include]).filter((e) => !skip.includes(e));
   for (const e of entries) copyEntry(path.join(src, e), path.join(targetData, targetProfileDir, e), problems);
   const cookieLocked = problems.filter((p) => /[\\/]Cookies(-journal)?$/.test(p.file));
   return { problems, cookieLocked: cookieLocked.length > 0 };
@@ -171,7 +171,7 @@ export async function start(name, o = {}) {
   if (!b.exe) throw new PilotError('NO_BROWSER', `${b.name} not found; set EDGE_PILOT_BROWSER_EXE to its executable`);
 
   let mode = o.mode || 'auto';
-  let userDataDir; let profileDir = 'Default'; let profile = null; const warnings = [];
+  let userDataDir; let profileDir = 'Default'; let profile = null; let cookieSource = null; const warnings = [];
 
   if (o.persist) mode = 'persist';
   if (mode === 'real') return startReal(name, b, o, warnings);
@@ -181,13 +181,20 @@ export async function start(name, o = {}) {
     profileDir = profile.dir;
     const linked = persistentFor(b.name, profile);
     const abe = appBoundEncryption(b.data);
-    const bridged = mode === 'auto' && abe && !linked ? await bridgeFor(b.name, profile) : null;
-    if (mode === 'auto' && linked && abe) {
+    const bridged = mode === 'auto' && abe ? await bridgeFor(b.name, profile) : null;
+    if (bridged) {
+      // Headless clone of the profile; its cookies (unreadable in a copy on Windows) come from the running
+      // browser through the bridge, read with chrome.cookies: no window, no tab, nothing on the user's screen.
+      userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
+      let r;
+      try { r = cloneProfile({ sourceData: b.data, profileDir, targetData: userDataDir, include: o.include || [], full: o.full, skip: ['Cookies', 'Cookies-journal'] }); }
+      catch (e) { fs.rmSync(userDataDir, { recursive: true, force: true }); throw e; }
+      mode = 'clone'; cookieSource = bridged;
+      warnings.push(`headless clone of "${profile.dir}" with the cookies of the running ${b.name}, copied through the edge-pilot bridge`);
+      for (const p of r.problems) warnings.push(`not copied: ${p.file} (${p.code})`);
+    } else if (mode === 'auto' && linked && abe) {
       mode = 'persist'; o.persist = linked.name;
       warnings.push(`using persistent profile "${linked.name}" linked to "${profile.dir}" (Windows app-bound cookies cannot be cloned)`);
-    } else if (bridged) {
-      warnings.push(`using the running ${b.name} profile "${profile.dir}" through the edge-pilot bridge (a window of your browser)`);
-      return startReal(name, b, { ...o, profile: profile.account || profile.dir, launch: false }, warnings);
     } else if (mode === 'auto' && abe) {
       throw new PilotError('APP_BOUND', [
         `${b.name} on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Either:`,
@@ -253,7 +260,7 @@ export async function start(name, o = {}) {
   if (ua) args.push(`--user-agent=${ua}`); // headless announces "HeadlessChrome", which some sites refuse
   if (o.windowSize) args.push(`--window-size=${o.windowSize}`);
   for (const a of o.args || []) args.push(a);
-  args.push(o.url || 'about:blank');
+  args.push((!cookieSource && o.url) || 'about:blank'); // with copied cookies, the first page opens once they are set
   const pid = launch(b.exe, args, { headed: o.headed });
 
   let port = null;
@@ -270,8 +277,44 @@ export async function start(name, o = {}) {
     cdp: `http://127.0.0.1:${port}`, startedAt: new Date().toISOString(), warnings,
   };
   for (let i = 0; i < 40 && !(await alive(s)); i++) await sleep(250);
+  if (cookieSource) {
+    try { s.cookiesCopied = await copyCookies(cookieSource, name, s.cdp); }
+    catch (e) { await stop(s); throw new PilotError('COOKIE_SYNC_FAILED', `copying cookies through the edge-pilot bridge failed: ${e.message}`); }
+    if (o.url) {
+      const c = await CDP.connect(s.cdp);
+      try {
+        const blank = (await c.pages()).find((p) => p.url === 'about:blank');
+        const p = blank ? await c.attach(blank.targetId) : await c.newPage();
+        await p.goto(o.url, { wait: 'none' });
+        s.tab = p.targetId;
+      } finally { c.close(); }
+    }
+  }
   writeSession(s);
   return s;
+}
+
+// Read every cookie of a real profile through its bridge (an all-tabs scope opens no window and attaches to no tab)
+// and set them in the session browser. Host-only cookies are set by URL so they stay host-only.
+async function copyCookies(bridge, name, cdpUrl) {
+  const key = `${name}-cookies`;
+  const sc = await openScope(bridge, { name: key, allTabs: true });
+  let cookies;
+  try {
+    const src = await CDP.connect(`http://127.0.0.1:${sc.port}/${sc.token}`);
+    try { ({ cookies } = await src.send('Storage.getCookies')); } finally { src.close(); }
+  } finally { await closeScope(bridge, key).catch(() => {}); }
+  const params = cookies.map((k) => {
+    const c = { name: k.name, value: k.value, path: k.path, secure: k.secure, httpOnly: k.httpOnly };
+    if (k.domain.startsWith('.')) c.domain = k.domain;
+    else c.url = `${k.secure ? 'https' : 'http'}://${k.domain}${k.path || '/'}`;
+    if (k.sameSite) c.sameSite = k.sameSite;
+    if (!k.session && k.expires > 0) c.expires = k.expires;
+    return c;
+  });
+  const dst = await CDP.connect(cdpUrl);
+  try { await dst.send('Storage.setCookies', { cookies: params }); } finally { dst.close(); }
+  return params.length;
 }
 
 // A connected bridge for this real profile, if any (never launches the browser).

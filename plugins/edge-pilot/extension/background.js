@@ -68,7 +68,8 @@ const ops = {
     return chrome.debugger.sendCommand(target, method, params || {});
   },
   async newWindow({ url, focused, state }) {
-    const w = await chrome.windows.create({ url: url || 'about:blank', focused: !!focused, ...(state ? { state } : {}) });
+    // An unfocused window without a size can open a few pixels high on Windows; pages then never lay out.
+    const w = await chrome.windows.create({ url: url || 'about:blank', focused: !!focused, ...(state ? { state } : { width: 1280, height: 900 }) });
     const tab = w.tabs?.[0] || (await chrome.tabs.query({ windowId: w.id }))[0];
     return { windowId: w.id, targetId: await targetOfTab(tab.id) };
   },

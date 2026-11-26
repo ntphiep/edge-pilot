@@ -51,7 +51,7 @@ edgectl start s1 --mode real --profile you@company.com
 
 ### Windows: one-time login
 
-Edge on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. Use real mode above, or create a headless persistent automation profile once per account:
+Edge on Windows encrypts cookies with app-bound encryption, so a copied profile starts logged out. With the bridge extension loaded in that profile, `edgectl start s1 --profile you@company.com` runs headless and copies the profile's cookies through the bridge, with nothing on screen. Without the bridge, use real mode above, or create a headless persistent automation profile once per account:
 
 ```powershell
 edgectl login work --for "Profile 1" --url https://outlook.office.com/mail/
@@ -66,7 +66,7 @@ From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactl
 | Path | Content |
 |---|---|
 | `.claude-plugin/marketplace.json` | Marketplace with one plugin |
-| `plugins/edge-pilot/bin/edgectl` | CLI entry (`edgectl.cmd` for cmd and PowerShell) |
+| `plugins/edge-pilot/bin/edgectl` | CLI entry (`edgectl.ps1` for PowerShell, `edgectl.cmd` for cmd) |
 | `plugins/edge-pilot/lib/` | CDP client, sessions, read-only guard, commands, bridge host |
 | `plugins/edge-pilot/extension/` | Bridge extension for real mode (Manifest V3, chrome.debugger) |
 | `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |

@@ -14,7 +14,7 @@ import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 import { installBridge, uninstallBridge, listBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'open']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
