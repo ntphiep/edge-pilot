@@ -45,3 +45,33 @@ Check each download: the byte count must equal the listing's `Length`. HTTP 401 
 3. Read `/$value` back and compare bytes.
 
 Before overwriting, compare the SHA-256 of the current remote file with the version the user approved; stop if it changed.
+
+## Write cells of a locked workbook (upload got 423)
+
+When someone has the workbook open, the upload fails with 423; write only the changed cells through Excel for the web instead (co-authoring merges them). From a production tool driven by Playwright over CDP; not re-run with edgectl. Run it on the session's endpoint (`edgectl cdp` prints the `connect_over_cdp` line):
+
+1. Open the workbook's `Doc.aspx?...&action=edit` link in a new tab of the session and wait (up to 2 minutes) for the frame that contains `#FormulaBar-NameBox-input`; Excel runs in an iframe of another origin.
+2. Grant clipboard access to that frame's origin and to the SharePoint origin: `context.grant_permissions(["clipboard-read","clipboard-write"], origin=...)`, or `edgectl send Browser.grantPermissions '{"permissions":["clipboardReadWrite","clipboardSanitizedWrite"],"origin":"<frame origin>"}' --root`.
+3. Per cell: click the name box, fill the address (`D7`), press Enter; write the value with `navigator.clipboard.write([new ClipboardItem({'text/html': <one-cell table>, 'text/plain': ...})])` evaluated in the frame, then press Ctrl+V. Line breaks inside a cell are `<br style="mso-data-placement:same-cell"/>` in the HTML.
+4. An empty target value: select the cell and press Delete.
+5. Pasting brings the source format; copy the column's format back with the Format Painter button (`get_by_role("button", name="Format Painter")`) from a reference cell.
+6. Wait 15 seconds before closing so the edits sync, then download the file and compare the cells with the target.
+
+## Lists: create and configure (only after the user approved it)
+
+From a production setup script that sends these calls with the session's cookies (Playwright `context.request`); not re-run with edgectl. Every POST needs a fresh `X-RequestDigest` from `POST <site>/_api/contextinfo`. `<L>` is `<site>/_api/web/lists/getbytitle('<list>')`.
+
+| Step | Request | Body and headers |
+|---|---|---|
+| Exists? | `GET <site>/_api/web/lists?$select=Id&$filter=Title eq '<list>'` | |
+| Create list | `POST <site>/_api/web/lists` | `{"Title":"<list>","BaseTemplate":100,"Description":"..."}`, `odata=nometadata` |
+| Versioning on | `POST <L>` | `{"__metadata":{"type":"SP.List"},"EnableVersioning":true}`, `odata=verbose`, `X-HTTP-Method: MERGE`, `IF-MATCH: *` |
+| Add a column | `POST <L>/fields/createfieldasxml` | `{"parameters":{"SchemaXml":"<Field Type=\"Choice\" DisplayName=\"Status\" Name=\"Status\">...</Field>","Options":0}}` |
+| Change choices | `POST <L>/fields/getbyinternalnameortitle('<field>')` | `{"__metadata":{"type":"SP.FieldChoice"},"Choices":{"__metadata":{"type":"Collection(Edm.String)"},"results":[...]}}`, verbose, MERGE |
+| Create a view | `POST <L>/views` | `{"__metadata":{"type":"SP.View"},"Title":"...","PersonalView":false,"RowLimit":100}`, verbose |
+| View filter, default | `POST <L>/views/getbytitle('<view>')` | `{"__metadata":{"type":"SP.View"},"ViewQuery":"<OrderBy>...</OrderBy>","DefaultView":true}`, verbose, MERGE |
+| View columns | `POST .../viewfields/removeallviewfields`, then `POST .../viewfields/addviewfield('<field>')` per column | |
+| Add an item | `POST <L>/items` | the fields as JSON, `odata=nometadata` |
+| Update an item | `POST <L>/items(<id>)` | changed fields, MERGE |
+
+Read the existing columns first (`GET <L>/fields?$select=InternalName`) and create only the missing ones, so the script can run again.

@@ -5,19 +5,19 @@ import os from 'node:os';
 import tls from 'node:tls';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CDP, sleep } from './cdp.mjs';
-import { browserInfo, browserVersion, listProfiles, pilotHome, slug, IS_WIN } from './platform.mjs';
+import { CDP, Page, sleep } from './cdp.mjs';
+import { browserInfo, browserVersion, listProfiles, pilotHome, slug, IS_WIN, loadAliases, aliasesFile } from './platform.mjs';
 import {
   start, stop, gc, pickSession, listSessions, alive, writeSession, readSession, tokensFile, guardLog,
-  importProfile, listPersistent, linkPersistent, writeAtomic, PilotError,
+  importProfile, listPersistent, linkPersistent, writeAtomic, PilotError, linuxSessionBus,
 } from './session.mjs';
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 import { installBridge, uninstallBridge, listBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
-const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'open', 'root']);
+const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'kept', 'open', 'root']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
 const SHORT = { s: 'session', X: 'method', H: 'H', d: 'data', o: 'out', h: 'help' };
 
@@ -111,6 +111,23 @@ function saveTokens(name, key, value) {
   writeAtomic(tokensFile(name), JSON.stringify(t, null, 2));
 }
 
+// Tokens kept after `stop` (token --keep): ~/.edge-pilot/tokens.json, mode 600, used until 2 minutes before expiry.
+const KEPT = () => path.join(pilotHome(), 'tokens.json');
+const DEFAULT_LIFE_MS = 50 * 60 * 1000; // a header whose expiry cannot be read (not a JWT)
+function loadKept() {
+  try { return JSON.parse(fs.readFileSync(KEPT(), 'utf8')); } catch { return {}; }
+}
+function tokenValid(t) {
+  const exp = Date.parse(t?.exp || '');
+  return !!t && (!exp || exp > Date.now() + 120000);
+}
+function keepToken(key, value) {
+  const all = loadKept();
+  for (const [k, v] of Object.entries(all)) if (!tokenValid(v)) delete all[k]; // drop expired ones on every write
+  all[key] = value;
+  writeAtomic(KEPT(), JSON.stringify(all, null, 2));
+}
+
 function headerList(list = []) {
   const h = {};
   for (const line of list) {
@@ -142,14 +159,22 @@ function reachable(host, timeoutMs = 15000) {
   });
 }
 
-// Where to evaluate: the page, or its frame whose URL matches frameRe. A cross-origin iframe is a target of its own;
-// a same-origin frame is reached through its default execution context.
+// Where to evaluate: the page, or its frame whose URL matches frameRe. A cross-origin iframe is a target of its own,
+// reached by auto-attaching to the page's children (headless and real mode alike); a same-origin frame is reached
+// through its default execution context.
 async function evalTarget(c, p, frameRe) {
   if (!frameRe) return { page: p };
   const re = new RegExp(frameRe);
-  const { targetInfos } = await c.send('Target.getTargets').catch(() => ({ targetInfos: [] }));
-  const oopif = targetInfos.find((t) => t.type === 'iframe' && re.test(t.url));
-  if (oopif) return { page: await c.attach(oopif.targetId) };
+  const children = [];
+  const offAttach = c.on((m, e, sid) => { if (m === 'Target.attachedToTarget' && sid === p.sessionId) children.push(e); });
+  await p.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+  await sleep(300); offAttach();
+  const oopif = children.find((e) => e.targetInfo.type === 'iframe' && re.test(e.targetInfo.url));
+  if (oopif) {
+    await c.send('Runtime.runIfWaitingForDebugger', {}, oopif.sessionId).catch(() => {});
+    return { page: new Page(c, oopif.targetInfo.targetId, oopif.sessionId) };
+  }
+  const targetInfos = children.map((e) => e.targetInfo);
   const { frameTree } = await p.send('Page.getFrameTree');
   const frames = [];
   (function walk(n) { frames.push(n.frame); (n.childFrames || []).forEach(walk); })(frameTree);
@@ -162,7 +187,7 @@ async function evalTarget(c, p, frameRe) {
   const off = p.on((m, e) => { if (m === 'Runtime.executionContextCreated') ctxs.push(e.context); });
   await p.send('Runtime.enable'); await sleep(200); off();
   const ctx = ctxs.find((x) => x.auxData?.frameId === f.id && x.auxData?.isDefault);
-  if (!ctx) throw new PilotError('NO_FRAME', `frame ${f.url} has no script context in this page: not loaded yet, or a cross-origin iframe in real mode (reachable in headless sessions only)`);
+  if (!ctx) throw new PilotError('NO_FRAME', `frame ${f.url} has no script context yet; retry once it has loaded`);
   return { page: p, contextId: ctx.id };
 }
 
@@ -173,6 +198,7 @@ cmds.help = () => out(`edgectl ${VERSION}: drive Edge/Chrome over CDP with your 
 Sessions
   doctor                              browser, profiles, sessions, agent-browser
   profiles                            real profiles with their signed-in account
+  alias [NAME PROFILE] [--remove NAME] short name for a profile, usable in every --profile / --for
   start [name] [--profile P] [--mode auto|clone|persist|fresh|real] [--persist NAME]
         [--headed] [--readonly [--allow RE]...] [--url U] [--include ENTRY]... [--full]
         [--browser edge|chrome] [--port N] [--arg FLAG]... [--ua STRING|keep]
@@ -194,14 +220,18 @@ Page work (-s NAME picks the session; default: the only running one)
                                       poll until JS is truthy N times in a row, across navigations
   send METHOD [JSON|@file] [--root]   raw DevTools command on the tab (--root: on the browser)
   fetch URL [-X M] [-H 'K: V']... [-d DATA|@file] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers] [--timeout S]
-                                      HTTP from inside the page: cookies, CORS and captured tokens
-  token [--url PAGE] --match RE [--header authorization]... [--save KEY] [--reuse] [--timeout S] [--print]
-                                      capture auth headers the web app sends
-  tokens [--print]                    saved tokens of the session
+                                      HTTP from inside the page: cookies, CORS and captured tokens;
+                                      with --token KEY and no session running: from Node with the kept token
+  token [--url PAGE] --match RE [--header authorization]... [--save KEY] [--reuse] [--keep] [--timeout S] [--print]
+                                      capture auth headers the web app sends; --keep also stores them in
+                                      ~/.edge-pilot/tokens.json (mode 600) for use after stop, until 2 min before expiry
+  tokens [--print] [--kept] [--forget KEY]
+                                      saved tokens of the session, or the kept ones; --forget deletes a kept token
   net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--all-tabs]
                                       record requests (tab + its workers) to discover APIs;
                                       with --bodies also the full request bodies (NNN-*.request.txt)
-  shot FILE [--url U] [--full] [--selector CSS] | pdf FILE [--url U]
+  shot FILE [--url U] [--full] [--selector CSS] [--width W --height H] | pdf FILE [--url U]
+                                      --selector waits until the element stops moving, retakes if it moved
   cookies [--domain D] [--format json|netscape|header --url U]
   download --url U | --click CSS [--dir D] [--timeout S]
   ab [agent-browser args]             agent-browser (snapshot, click @e3, fill...) on this session
@@ -219,7 +249,37 @@ cmds.doctor = async () => {
   for (const s of listSessions()) res.sessions.push({ name: s.name, mode: s.mode, profile: s.profile, cdp: s.cdp, alive: await alive(s) });
   res.persistent = listPersistent().map((p) => p.name);
   res.bridges = (await listBridges()).map((b) => ({ browser: b.browser, account: b.email, product: b.product, ext: b.extVersion, host: b.hostVersion }));
+  res.aliases = loadAliases();
+  if (process.platform === 'linux') {
+    const bus = linuxSessionBus();
+    let userns = null;
+    try { userns = fs.readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim() === '1'; } catch { /* no AppArmor */ }
+    res.linux = {
+      sessionBus: bus && !bus.found ? `missing: ${bus.path} (cloned cookies stay encrypted without the desktop keyring; log in to the desktop once)` : process.env.DBUS_SESSION_BUS_ADDRESS || null,
+      desktop: bus?.desktop || null,
+      apparmorRestrictsUserns: userns,
+      ...(userns ? { note: 'a Chromium without its own AppArmor profile (agent-browser or Playwright downloads) cannot start its sandbox here: run agent-browser with --args "--no-sandbox"; edgectl ab is not affected, it drives the edgectl browser' } : {}),
+    };
+  }
   out(res);
+};
+
+// Short names for profiles: edgectl alias work "Profile 2", then --profile work. Keeps emails out of commands.
+cmds.alias = async (pos, opt) => {
+  const all = loadAliases();
+  if (opt.remove) {
+    const k = String(opt.remove).toLowerCase(); const had = k in all;
+    delete all[k]; writeAtomic(aliasesFile(), JSON.stringify(all, null, 2));
+    return out({ removed: k, existed: had });
+  }
+  if (!pos[0]) return out(all);
+  if (!pos[1]) throw new PilotError('USAGE', 'usage: edgectl alias [NAME PROFILE] [--remove NAME] [--browser edge|chrome]');
+  const b = browserInfo(opt.browser || 'edge');
+  const p = resolveProfile(b.data, pos[1]);
+  if (!p) throw new PilotError('NO_PROFILE', `no profile in ${b.data}`);
+  all[pos[0].toLowerCase()] = p.dir;
+  writeAtomic(aliasesFile(), JSON.stringify(all, null, 2));
+  out({ alias: pos[0].toLowerCase(), profile: p.dir, file: aliasesFile() });
 };
 
 cmds.profiles = async (pos, opt) => {
@@ -417,12 +477,13 @@ async function pageForOrigin(c, s, opt, url) {
   return p;
 }
 
-cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
+async function fetchInSession(pos, opt, s, c) {
   const url = pos[0];
   if (!url) throw new PilotError('USAGE', 'usage: edgectl fetch URL [-X METHOD] [-H "K: V"] [-d DATA] [--token KEY] [-o FILE]');
   const headers = { ...headerList(opt.H) };
   if (opt.token) {
-    const t = loadTokens(s.name)[opt.token];
+    const kept = loadKept()[opt.token];
+    const t = loadTokens(s.name)[opt.token] || (kept && tokenValid(kept) ? kept : null);
     if (!t) throw new PilotError('NO_TOKEN', `no token "${opt.token}" in session ${s.name}; capture it with: edgectl token --match ... --save ${opt.token}`);
     Object.assign(headers, t.headers);
   }
@@ -466,6 +527,39 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
     }
   }
   if (r.status === 0) throw new PilotError('FETCH_FAILED', `fetch ${url}: ${r.error}`);
+  emitResponse(r, opt);
+}
+
+// A kept token, sent from Node without any browser: for detectors and loops that must not start Edge.
+async function fetchKept(pos, opt) {
+  const url = pos[0];
+  if (!url) throw new PilotError('USAGE', 'usage: edgectl fetch URL --token KEY [-X METHOD] [-H "K: V"] [-d DATA] [-o FILE]');
+  const t = loadKept()[opt.token];
+  if (!t) throw new PilotError('NO_TOKEN', `no running session and no kept token "${opt.token}"; capture one with: edgectl token --match ... --save ${opt.token} --keep`);
+  if (!tokenValid(t)) throw new PilotError('TOKEN_EXPIRED', `kept token "${opt.token}" expired at ${t.exp}; start a session and capture it again`);
+  const method = opt.method || (opt.data !== undefined ? 'POST' : 'GET');
+  try {
+    const resp = await fetch(url, { method, headers: { ...t.headers, ...headerList(opt.H) }, body: opt.data !== undefined ? readArg(opt.data) : undefined,
+      redirect: 'follow', signal: AbortSignal.timeout((Number(opt.timeout) || 60) * 1000) });
+    const headers = Object.fromEntries(resp.headers.entries());
+    const r = opt.out ? { status: resp.status, headers, b64: Buffer.from(await resp.arrayBuffer()).toString('base64') }
+      : { status: resp.status, headers, body: await resp.text() };
+    info(`note: sent from Node with kept token "${opt.token}" (no browser session)`);
+    emitResponse(r, opt);
+  } catch (e) {
+    throw new PilotError('FETCH_FAILED', `fetch ${url}: ${e.message}`);
+  }
+}
+
+cmds.fetch = async (pos, opt) => {
+  if (opt.token && !opt.session) {
+    const live = await pickSession().catch((e) => { if (e.code === 'NO_SESSION') return null; throw e; });
+    if (!live) return fetchKept(pos, opt);
+  }
+  return withSession(opt, (s, c) => fetchInSession(pos, opt, s, c));
+};
+
+function emitResponse(r, opt) {
   if (r.status === 401 || r.status === 403) {
     info(`note: HTTP ${r.status}: ${opt.token ? `token "${opt.token}"` : 'the login'} expired or lacks access; capture the token again (edgectl token ... --save KEY) or start a new session`);
   }
@@ -480,7 +574,7 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
     process.stdout.write(r.body + (r.body.endsWith('\n') ? '' : '\n'));
   }
   if (r.status >= 400) process.exitCode = 1;
-});
+}
 
 // Network events of a tab and of every worker and iframe it starts; with allTabs, of every target of the browser
 // (service and shared workers included). Web apps like Teams call their APIs from workers, not from the page.
@@ -510,12 +604,12 @@ cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
   const re = new RegExp(opt.match);
   const store = loadTokens(s.name);
   const key = opt.save || null;
-  if (opt.reuse && key && store[key]) {
-    const exp = Date.parse(store[key].exp || '');
-    if (!exp || exp > Date.now() + 120000) {
-      out({ key, reused: true, url: store[key].url, exp: store[key].exp, headers: Object.fromEntries(Object.entries(store[key].headers).map(([k, v]) => [k, opt.print ? v : mask(v)])) });
-      return;
-    }
+  const kept = key ? loadKept()[key] : null;
+  const prior = opt.reuse && key ? [store[key], kept].find((t) => t && tokenValid(t)) : null;
+  if (prior) {
+    if (!store[key]) saveTokens(s.name, key, prior);
+    out({ key, reused: true, url: prior.url, exp: prior.exp, headers: Object.fromEntries(Object.entries(prior.headers).map(([k, v]) => [k, opt.print ? v : mask(v)])) });
+    return;
   }
   const p = await getPage(c, s, opt);
   const net = await watchNetwork(c, p, { allTabs: true });
@@ -546,14 +640,22 @@ cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
   const k = key || new URL(found.url).host;
   const auth = found.headers.authorization || Object.values(found.headers)[0];
   const jwt = jwtInfo(auth);
-  saveTokens(s.name, k, { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp });
-  out({ key: k, url: found.url, jwt, headers: Object.fromEntries(Object.entries(found.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name) });
+  const entry = { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp };
+  saveTokens(s.name, k, entry);
+  if (opt.keep) keepToken(k, { ...entry, exp: entry.exp || new Date(Date.now() + DEFAULT_LIFE_MS).toISOString() });
+  out({ key: k, url: found.url, jwt, headers: Object.fromEntries(Object.entries(found.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name), ...(opt.keep ? { kept: KEPT() } : {}) });
 });
 
 cmds.tokens = async (pos, opt) => {
+  if (opt.forget) {
+    const all = loadKept(); const had = opt.forget in all;
+    delete all[opt.forget]; writeAtomic(KEPT(), JSON.stringify(all, null, 2));
+    return out({ forgot: opt.forget, existed: had });
+  }
+  const show = (t) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, { ...v, valid: tokenValid(v), headers: Object.fromEntries(Object.entries(v.headers).map(([h, x]) => [h, opt.print ? x : mask(x)])) }]));
+  if (opt.kept) return out(show(loadKept()));
   const s = await pickSession(opt.session);
-  const t = loadTokens(s.name);
-  out(Object.fromEntries(Object.entries(t).map(([k, v]) => [k, { ...v, headers: Object.fromEntries(Object.entries(v.headers).map(([h, x]) => [h, opt.print ? x : mask(x)])) }])));
+  out(show(loadTokens(s.name)));
 };
 
 cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
@@ -602,19 +704,35 @@ cmds.shot = (pos, opt) => withSession(opt, async (s, c) => {
   if (opt.width) await p.send('Emulation.setDeviceMetricsOverride', { width: Number(opt.width), height: Number(opt.height) || 900, deviceScaleFactor: 1, mobile: false });
   if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
   const params = { format: file.endsWith('.jpg') || file.endsWith('.jpeg') ? 'jpeg' : 'png' };
+  let data; let moved = 0;
   if (opt.selector) {
-    const box = await p.call(`(sel) => { const e = document.querySelector(sel); if (!e) return null; e.scrollIntoView({block:'center'});
-      const r = e.getBoundingClientRect(); return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height }; }`, opt.selector);
+    // The element is measured until two readings agree (late images and fonts shift it), captured, and measured
+    // again; when it moved during the capture the shot is retaken (3 tries). The page scroll is restored afterwards.
+    const MEASURE = `(sel, scroll) => { const e = document.querySelector(sel); if (!e) return null;
+      if (scroll) { window.__epScroll ??= [scrollX, scrollY]; e.scrollIntoView({ block: 'center' }); }
+      const r = e.getBoundingClientRect(); return { x: r.x + scrollX, y: r.y + scrollY, width: r.width, height: r.height }; }`;
+    const same = (a, b) => a && b && ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) < 1);
+    let box = await p.call(MEASURE, opt.selector, true);
     if (!box) throw new PilotError('NO_ELEMENT', `no element matches ${opt.selector}`);
-    Object.assign(params, { clip: { ...box, scale: 1 }, captureBeyondViewport: true });
-  } else if (opt.full) {
-    const m = await p.send('Page.getLayoutMetrics');
-    const sz = m.cssContentSize || m.contentSize;
-    Object.assign(params, { clip: { x: 0, y: 0, width: sz.width, height: sz.height, scale: 1 }, captureBeyondViewport: true });
+    for (let i = 0; i < 10; i++) { await sleep(150); const b = await p.call(MEASURE, opt.selector, false); if (same(box, b)) break; box = b; }
+    for (let i = 0; i < 3; i++) {
+      if (!box?.width || !box?.height) throw new PilotError('NO_ELEMENT', `${opt.selector} has no visible size`);
+      ({ data } = await p.send('Page.captureScreenshot', { ...params, clip: { ...box, scale: 1 }, captureBeyondViewport: true }));
+      const after = await p.call(MEASURE, opt.selector, false);
+      if (same(box, after)) break;
+      moved++; box = after;
+    }
+    await p.evaluate('if (window.__epScroll) { scrollTo(...window.__epScroll); delete window.__epScroll; }').catch(() => {});
+  } else {
+    if (opt.full) {
+      const m = await p.send('Page.getLayoutMetrics');
+      const sz = m.cssContentSize || m.contentSize;
+      Object.assign(params, { clip: { x: 0, y: 0, width: sz.width, height: sz.height, scale: 1 }, captureBeyondViewport: true });
+    }
+    ({ data } = await p.send('Page.captureScreenshot', params));
   }
-  const { data } = await p.send('Page.captureScreenshot', params);
   fs.writeFileSync(file, Buffer.from(data, 'base64'));
-  out({ out: path.resolve(file), url: await p.url() });
+  out({ out: path.resolve(file), url: await p.url(), ...(moved ? { retakes: moved } : {}) });
 });
 
 cmds.pdf = (pos, opt) => withSession(opt, async (s, c) => {

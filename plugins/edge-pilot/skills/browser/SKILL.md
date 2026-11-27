@@ -1,6 +1,6 @@
 ---
 name: browser
-description: Drive Microsoft Edge (or Chrome) with the user's real logins through the edgectl CLI. Use for any web task that needs a signed-in account or a real browser - reading Outlook mail, Teams chats, SharePoint/OneDrive files, Jira, Confluence, Power BI, WhatsApp Web or any internal web app; calling a web app's own API with its captured token; discovering which API a page uses; screenshots, PDFs, downloads; clicking and filling forms. Works on Windows, Linux and macOS.
+description: Drive Microsoft Edge (or Chrome) with the user's real logins through the edgectl CLI. Use for any web task that needs a signed-in account or a real browser - reading Outlook mail, Teams chats, SharePoint/OneDrive files and lists, Excel for the web, Jira, Confluence, Power BI, Business Central, Travel Compositor, Facebook, WhatsApp Web or any internal web app; calling a web app's own API with its captured token; discovering which API a page uses; screenshots, PDFs, downloads; clicking and filling forms. Works on Windows, Linux and macOS.
 ---
 
 # edgectl: the user's browser, scriptable
@@ -22,7 +22,8 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 
 ```bash
 edgectl profiles                                  # real profiles and their signed-in account
-edgectl start work --profile user@company.com     # clone that profile into a headless session
+edgectl alias work user@company.com               # once: a short name, so commands carry no email
+edgectl start work --profile work                 # clone that profile into a headless session
 edgectl token --url https://outlook.office.com/mail/ --match 'outlook\.(office\.com|cloud\.microsoft)/.*(/api/|service\.svc)' --save outlook
 edgectl fetch 'https://outlook.office.com/api/v2.0/me/mailfolders?$top=10' --token outlook
 edgectl stop work                                 # always stop: clones hold cookies
@@ -45,7 +46,9 @@ edgectl stop work                                 # always stop: clones hold coo
 ## Tips
 
 - `edgectl fetch` runs inside a tab of the target origin, so cookies and CORS behave like the app. If the app redirected to another origin (outlook.office.com to outlook.cloud.microsoft), fetch retries on the page origin, then from Node with the session cookies. `--via page|node` forces one path.
-- `edgectl token --reuse --save KEY` returns the saved token while it is valid, so loops do not reopen the app.
+- `edgectl token --reuse --save KEY` returns the saved token while it is valid, so loops do not reopen the app. Add `--keep` and the token outlives `stop`: `edgectl fetch URL --token KEY` with no session running sends it from Node until 2 minutes before it expires; `edgectl tokens --forget KEY` deletes it.
+- Prefer headless sessions; open a window (`--headed`, `--mode real`, `edgectl login`) only when the user asks for one.
+- Linux over ssh or cron: `start` takes the desktop session bus and desktop variables itself, so clones decrypt their cookies; `edgectl doctor` reports a missing bus or an AppArmor user-namespace restriction (then `--arg --no-sandbox`).
 - `fetch` notes 401/403 as an expired token or login and refuses with `LOGIN_NEEDED` when the app's tab sits on a sign-in page: start a new session (Windows copies the running Edge's cookies at start) instead of retrying.
 - Wait for app state with `edgectl wait 'JS condition' --stable 2`, not fixed sleeps; it survives sign-in redirects.
 - Infinite-scroll feeds often stop loading in automation; record the feed's own query with `net --bodies` and replay it with the next cursor (`references/recipes/facebook.md`).

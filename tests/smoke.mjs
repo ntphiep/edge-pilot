@@ -73,6 +73,10 @@ async function suite(mode) {
     ck('token capture', tk.key === 'api' && tk.headers.authorization.startsWith('Bearer tes'), JSON.stringify(tk));
     const wk = json(await run(['token', '--url', `${BASE}/`, '--match', '/api/worker', '--save', 'wk', '-s', S, '--timeout', '20']));
     ck('token capture from a web worker', wk.key === 'wk' && wk.headers.authorization.startsWith('Bearer wor'), JSON.stringify(wk));
+    if (mode === 'fresh') {
+      const kp = json(await run(['token', '--url', `${BASE}/`, '--match', '/api/data', '--save', 'keptapi', '--keep', '-s', S, '--timeout', '20']));
+      ck('token --keep stores the token', !!kp.kept && fs.statSync(kp.kept).isFile(), JSON.stringify(kp));
+    }
     const f = await run(['fetch', `${BASE}/api/data`, '--token', 'api', '-s', S]);
     ck('fetch with token', JSON.parse(f.stdout).auth === 'Bearer test-token-1234567890', f.stdout);
     const fp = await run(['fetch', `${BASE}/api/data`, '-d', 'x', '-s', S]);
@@ -93,10 +97,31 @@ async function suite(mode) {
     await run(['open', `${BASE}/x`, '-s', S]);
     await run(['wait', 'document.querySelector("iframe") && true', '--timeout', '10', '-s', S]);
     await new Promise((r) => setTimeout(r, 1000));
-    const fr1 = await run(['eval', 'document.getElementById("in").textContent', '--frame', '^http://localhost', '-s', S], { allowFail: mode === 'real' });
-    if (mode === 'real') ck('cross-origin iframe refused with NO_FRAME', /NO_FRAME/.test(fr1.stderr), fr1.stdout + fr1.stderr);
-    else ck('eval in a cross-origin iframe', fr1.stdout.trim() === 'inner', fr1.stdout + fr1.stderr);
+    const fr1 = await run(['eval', 'document.getElementById("in").textContent', '--frame', '^http://localhost', '-s', S]);
+    ck('eval in a cross-origin iframe', fr1.stdout.trim() === 'inner', fr1.stdout + fr1.stderr);
+    if (mode === 'real') {
+      const vh = Number((await run(['eval', 'innerHeight', '-s', S])).stdout.trim());
+      // a headless test browser clamps windows to its 800x600 screen; a desktop window without a size could open 7 px high
+      ck('real-mode window has a usable size', vh >= 400, String(vh));
+    }
     await run(['open', `${BASE}/`, '-s', S]);
+    // an element that grows while it is measured: the shot waits until it stops moving
+    await run(['eval', `(() => { const d = document.createElement('div'); d.id = 'grow'; d.style.cssText = 'width:120px;height:40px;background:#c00';
+      document.body.prepend(d); let n = 0; const t = setInterval(() => { d.style.height = (40 + 20 * ++n) + 'px'; if (n === 5) clearInterval(t); }, 100); return 1; })()`, '-s', S]);
+    const el = json(await run(['shot', path.join(TMP, `${mode}-el.png`), '--selector', '#grow', '-s', S]));
+    const png = fs.readFileSync(el.out);
+    ck('element shot waits for the final size', png.readUInt32BE(20) === 140, `height ${png.readUInt32BE(20)}`);
+    if (mode === 'real') {
+      const { listBridges } = await import('../plugins/edge-pilot/lib/bridge.mjs');
+      const { copyCookies } = await import('../plugins/edge-pilot/lib/session.mjs');
+      process.env.EDGE_PILOT_HOME = ENV.EDGE_PILOT_HOME; // the bridge registry of the test browser
+      const F = `smokecopy${process.pid}`;
+      const fs2 = json(await run(['start', F, '--mode', 'fresh', '--browser', browser]));
+      const n = await copyCookies((await listBridges())[0], F, fs2.cdp);
+      const got = json(await run(['cookies', '--url', `${BASE}/`, '-s', F]));
+      ck('cookies of the running profile copy into a headless session', n > 0 && got.some((k) => k.name === 'sid' && k.value === 'abc' && k.domain === '127.0.0.1'), JSON.stringify(got));
+      await run(['stop', F], { allowFail: true });
+    }
     const sd = json(await run(['send', 'Runtime.evaluate', '{"expression":"1+2","returnByValue":true}', '-s', S]));
     ck('send a raw DevTools command', sd.result?.value === 3, JSON.stringify(sd));
     const dn = await run(['fetch', `${BASE}/api/denied`, '-s', S], { allowFail: true });
@@ -147,7 +172,39 @@ async function suite(mode) {
     const left = (await run(['ls'])).stdout;
     ck('sessions stopped', !left.includes(S) && !left.includes(RO), left);
   }
+  if (mode === 'fresh') { // no session runs now: the kept token is sent from Node
+    const kf = await run(['fetch', `${BASE}/api/data`, '--token', 'keptapi'], { allowFail: true });
+    ck('fetch with a kept token after stop', kf.ok && JSON.parse(kf.stdout).auth === 'Bearer test-token-1234567890' && /kept token/.test(kf.stderr), kf.stdout + kf.stderr);
+    const kl = json(await run(['tokens', '--kept']));
+    ck('tokens --kept lists it masked', kl.keptapi?.valid === true && !JSON.stringify(kl).includes('test-token-1234567890'), JSON.stringify(kl));
+    const fg = json(await run(['tokens', '--forget', 'keptapi']));
+    const gone = await run(['fetch', `${BASE}/api/data`, '--token', 'keptapi'], { allowFail: true });
+    ck('tokens --forget removes it', fg.existed === true && /NO_TOKEN/.test(gone.stderr), gone.stderr);
+  }
 }
+
+// Profile aliases and clone hygiene, on a made-up user data dir: no running browser needed for the alias part.
+async function profileChecks() {
+  const udd = path.join(TMP, 'fake-udd');
+  fs.mkdirSync(path.join(udd, 'Profile 7'), { recursive: true });
+  fs.writeFileSync(path.join(udd, 'Local State'), JSON.stringify({ profile: { info_cache: { 'Profile 7': { name: 'Seven', user_name: 'seven@example.com' } } } }));
+  // a 144 % zoom the user set for the test site; a clone must not inherit it (it would scale shots and measurements)
+  fs.writeFileSync(path.join(udd, 'Profile 7', 'Preferences'), JSON.stringify({ partition: { per_host_zoom_levels: { x: { '127.0.0.1': { zoom_level: 2.0, last_modified: '13370000000000000' } } } } }));
+  ENV = { ...process.env, EDGE_PILOT_HOME: path.join(TMP, 'home-profiles'), EDGE_PILOT_USER_DATA: udd };
+  const a = json(await run(['alias', 'seven', 'seven@example.com']));
+  ck0('alias resolves an account to its profile folder', a.profile === 'Profile 7', JSON.stringify(a));
+  const Z = `smokezoom${process.pid}`;
+  try {
+    const st = json(await run(['start', Z, '--mode', 'clone', '--profile', 'seven', '--browser', browser]));
+    ck0('start --profile takes an alias', st.profile?.dir === 'Profile 7', JSON.stringify(st));
+    await run(['open', `${BASE}/`, '-s', Z]);
+    const dpr = (await run(['eval', 'devicePixelRatio', '-s', Z])).stdout.trim();
+    ck0('clone drops the per-site zoom of the real profile', dpr === '1', dpr);
+  } finally { await run(['stop', Z], { allowFail: true }); }
+  const rm = json(await run(['alias', '--remove', 'seven']));
+  ck0('alias --remove', rm.existed === true && !('seven' in json(await run(['alias']))), JSON.stringify(rm));
+}
+const ck0 = (name, cond, detail) => check(`[profiles] ${name}`, cond, detail);
 
 // A throwaway headless browser with the bridge extension loaded, and an EDGE_PILOT_HOME of its own.
 async function realBrowser() {
@@ -172,6 +229,8 @@ async function realBrowser() {
 
 let realChild = null;
 try {
+  await profileChecks();
+  ENV = { ...process.env, EDGE_PILOT_HOME: path.join(TMP, 'home-fresh') }; // kept tokens stay out of the real home
   await suite('fresh');
   if (!noReal) {
     realChild = await realBrowser();

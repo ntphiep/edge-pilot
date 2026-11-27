@@ -103,8 +103,20 @@ export function cloneProfile({ sourceData, profileDir, targetData, include = [],
     ? fs.readdirSync(src).filter((e) => !FULL_SKIP.has(e) && !SKIP_NAMES.has(e))
     : [...CLONE_BASE, ...include]).filter((e) => !skip.includes(e));
   for (const e of entries) copyEntry(path.join(src, e), path.join(targetData, targetProfileDir, e), problems);
+  resetZoom(path.join(targetData, targetProfileDir, 'Preferences'));
   const cookieLocked = problems.filter((p) => /[\\/]Cookies(-journal)?$/.test(p.file));
   return { problems, cookieLocked: cookieLocked.length > 0 };
+}
+
+// Zoom levels the user set per site (or as default) would scale screenshots and layout measurements of the clone.
+export function resetZoom(prefsFile) {
+  try {
+    const prefs = JSON.parse(fs.readFileSync(prefsFile, 'utf8'));
+    if (!prefs.partition) return;
+    delete prefs.partition.per_host_zoom_levels;
+    delete prefs.partition.default_zoom_level;
+    fs.writeFileSync(prefsFile, JSON.stringify(prefs));
+  } catch { /* no Preferences copied */ }
 }
 
 // Windows Chromium 127+ keeps an app-bound key in Local State; cookies under it only open in the original user data dir.
@@ -217,8 +229,12 @@ export async function start(name, o = {}) {
           mode = 'persist'; o.persist = linked.name;
           warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; using linked persistent profile "${linked.name}"`);
         } else if (viaBridge) {
-          warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; using that browser through the edge-pilot bridge`);
-          return startReal(name, b, { ...o, profile: profile.account || profile.dir, launch: false }, warnings);
+          // same as the Windows path: a headless clone whose cookies come through the bridge, no window opened
+          userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
+          const r2 = cloneProfile({ sourceData: b.data, profileDir, targetData: userDataDir, include: o.include || [], full: o.full, skip: ['Cookies', 'Cookies-journal'] });
+          mode = 'clone'; cookieSource = viaBridge;
+          warnings.push(`cookies of "${profile.dir}" are locked by the running ${b.name}; copied them through the edge-pilot bridge`);
+          for (const p of r2.problems) warnings.push(`not copied: ${p.file} (${p.code})`);
         } else {
           throw new PilotError('SOURCE_LOCKED', [
             `the running ${b.name} locks the cookie database of profile "${profile.dir}".`,
@@ -246,6 +262,10 @@ export async function start(name, o = {}) {
     userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${CLONE_PREFIX}${name}-`));
   }
   if (!userDataDir) throw new PilotError('BAD_MODE', `unknown mode "${mode}" (auto, clone, persist, fresh, real)`);
+  const bus = linuxSessionBus();
+  if (bus && mode === 'clone' && !cookieSource && (!bus.found || !bus.desktop)) {
+    warnings.push(`${bus.found ? 'no desktop session variables (XDG_CURRENT_DESKTOP)' : `no session D-Bus at ${bus.path}`}: the browser cannot pick the keyring, so the cloned cookies may stay unreadable; log in to the desktop once, pass --arg --password-store=kwallet5 (KDE) or gnome-libsecret (GNOME), or use a persistent profile (edgectl login)`);
+  }
 
   fs.rmSync(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
   const args = [
@@ -268,7 +288,8 @@ export async function start(name, o = {}) {
   if (!port) {
     killTree(pid, userDataDir);
     if (mode !== 'persist') await rmRetry(userDataDir);
-    throw new PilotError('LAUNCH_FAILED', `${b.name} did not open a DevTools port within 30 s (user data dir ${userDataDir})`);
+    const hint = !IS_WIN && !IS_MAC && !(o.args || []).includes('--no-sandbox') ? '; if the kernel restricts user namespaces (edgectl doctor shows apparmorRestrictsUserns), retry with --arg --no-sandbox' : '';
+    throw new PilotError('LAUNCH_FAILED', `${b.name} did not open a DevTools port within 30 s (user data dir ${userDataDir})${hint}`);
   }
   const s = {
     name, browser: b.name, mode, headed: !!o.headed, readonly: !!o.readonly,
@@ -296,7 +317,7 @@ export async function start(name, o = {}) {
 
 // Read every cookie of a real profile through its bridge (an all-tabs scope opens no window and attaches to no tab)
 // and set them in the session browser. Host-only cookies are set by URL so they stay host-only.
-async function copyCookies(bridge, name, cdpUrl) {
+export async function copyCookies(bridge, name, cdpUrl) {
   const key = `${name}-cookies`;
   const sc = await openScope(bridge, { name: key, allTabs: true });
   let cookies;
@@ -346,6 +367,32 @@ async function startReal(name, b, o, warnings) {
   };
   writeSession(s);
   return s;
+}
+
+// Linux: Edge and Chrome read the cookie key from the desktop keyring (KWallet, GNOME keyring) over the session D-Bus,
+// and pick the keyring by the desktop variables (XDG_CURRENT_DESKTOP, KDE_SESSION_VERSION). A shell from ssh or cron
+// has neither, so the browser falls back to its built-in key and the real cookies do not decrypt (tested on KDE:
+// 0 cookies without the variables, 1435 with them). Takes the bus socket and the desktop variables of the user's
+// graphical session (systemd user manager) for every variable that is unset. null off Linux.
+const DESKTOP_VARS = ['XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'DESKTOP_SESSION', 'KDE_FULL_SESSION', 'KDE_SESSION_VERSION'];
+export function linuxSessionBus() {
+  if (IS_WIN || IS_MAC) return null;
+  const dir = process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`;
+  const bus = path.join(dir, 'bus');
+  const found = !!process.env.DBUS_SESSION_BUS_ADDRESS || fs.existsSync(bus);
+  if (!found) return { path: bus, found };
+  process.env.XDG_RUNTIME_DIR ||= dir;
+  process.env.DBUS_SESSION_BUS_ADDRESS ||= `unix:path=${bus}`;
+  if (!process.env.XDG_CURRENT_DESKTOP) {
+    try {
+      const env = execFileSync('systemctl', ['--user', 'show-environment'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+      for (const line of env.split('\n')) {
+        const i = line.indexOf('='); const k = line.slice(0, i);
+        if (DESKTOP_VARS.includes(k) && !process.env[k]) process.env[k] = line.slice(i + 1);
+      }
+    } catch { /* no systemd user manager */ }
+  }
+  return { path: bus, found, desktop: process.env.XDG_CURRENT_DESKTOP || null };
 }
 
 // The user agent the same browser sends with a window, built from the installed version.

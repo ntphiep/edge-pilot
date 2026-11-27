@@ -80,10 +80,17 @@ export function listProfiles(dataDir) {
   }));
 }
 
-// Accept a profile directory ("Profile 1"), a display name or an account email.
+// Short names for profiles (edgectl alias), so commands and transcripts need no email: ~/.edge-pilot/aliases.json.
+export const aliasesFile = () => path.join(pilotHome(), 'aliases.json');
+export function loadAliases() {
+  try { return JSON.parse(fs.readFileSync(aliasesFile(), 'utf8')); } catch { return {}; }
+}
+
+// Accept an alias, a profile directory ("Profile 1"), a display name or an account email.
 export function resolveProfile(dataDir, want) {
   const all = listProfiles(dataDir);
   if (!want) return all.find((p) => p.dir === 'Default') || all[0];
+  want = loadAliases()[String(want).toLowerCase()] || want;
   const w = want.toLowerCase();
   const hit = all.find((p) => p.dir.toLowerCase() === w)
     || all.find((p) => p.account.toLowerCase() === w)

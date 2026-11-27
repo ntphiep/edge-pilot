@@ -23,7 +23,7 @@ Without Azure CLI, a token can be captured from the Power BI page instead: `edge
 
 1. `edgectl open 'https://app.powerbi.com/home?experience=power-bi' --wait 5000`, then wait until the host is `app.powerbi.com` and the path does not start with `/signin` (the redirects of a fresh session are slow; check with `edgectl eval location.href`).
 2. `edgectl open 'https://app.powerbi.com/groups/<group>/reports/<report>/<pageName>?experience=power-bi'`.
-3. Wait until the page is calm: `edgectl eval` until `document.querySelector('[data-testid="display-area"]')` exists, `document.querySelectorAll('visual-container').length > 0` and no `.powerbi-spinner, [role="progressbar"]` is visible, twice in a row.
+3. Wait until the page is calm: `edgectl wait "document.querySelector('[data-testid=display-area]') && document.querySelectorAll('visual-container').length > 0 && ![...document.querySelectorAll('.powerbi-spinner, [role=progressbar]')].some((e) => e.offsetParent)" --stable 2 --every 1000 --timeout 120`.
 4. `edgectl shot page.png --selector '[data-testid="display-area"]' --width 1600 --height 1000`.
 
 Reports with automatic page refresh show a spinner every few seconds: take the shot after a timeout and mark it incomplete. Skip "Usage metrics" reports and paginated reports.

@@ -9,7 +9,9 @@
 | `fresh` | Empty profile | Deleted by `stop` | Public sites, tests |
 | `real` | The user's running browser profile itself, through the bridge extension | `stop` closes the session window | Any machine, Windows above all: every login of that profile, MFA and SSO included, with no copy and no login step |
 
-`--mode auto` (default) clones. On Windows, where a copied profile cannot decrypt its cookies, it clones everything except the cookies and copies the cookies of the running profile through its bridge extension (read with `chrome.cookies`: no window, no tab, no debugging bar); the session stays headless and the output reports `cookiesCopied`. Without a connected bridge it opens the persistent profile linked to that real profile, or fails with `APP_BOUND` and both setup options. A cookie file locked by the running browser (Linux, macOS) leads to the linked persistent profile, else the bridge in real mode, else `SOURCE_LOCKED`.
+`--mode auto` (default) clones. On Windows, where a copied profile cannot decrypt its cookies, it clones everything except the cookies and copies the cookies of the running profile through its bridge extension (read with `chrome.cookies`: no window, no tab, no debugging bar); the session stays headless and the output reports `cookiesCopied`. Without a connected bridge it opens the persistent profile linked to that real profile, or fails with `APP_BOUND` and both setup options. A cookie file locked by the running browser leads to the linked persistent profile, else the same headless clone with cookies copied through the bridge, else `SOURCE_LOCKED`. Every clone drops the per-site and default zoom of the real profile (`partition.per_host_zoom_levels` and `partition.default_zoom_level` in `Preferences`), so screenshots and measurements come out at 100 %.
+
+On Linux, Edge and Chrome read the cookie key from the desktop keyring (KWallet, GNOME keyring) over the session D-Bus and choose the keyring by `XDG_CURRENT_DESKTOP` and `KDE_SESSION_VERSION`. A shell opened by ssh or cron has none of these, and a clone then starts with no cookies (tested on KDE Plasma: 0 cookies without the variables, 1435 with them). `start` takes the bus socket `$XDG_RUNTIME_DIR/bus` and the desktop variables of the graphical session (`systemctl --user show-environment`) for every variable that is unset. With no desktop login there is no bus: the session starts with a warning; use `--arg --password-store=kwallet5` (KDE) or `gnome-libsecret` (GNOME), or a persistent profile.
 
 Pick the mode by the task: `real` when the work needs the user's own logins right now or a page the user already has open; `clone` or `persist` for long, silent or parallel background work that must not open windows on the user's screen.
 
@@ -118,6 +120,8 @@ Token capture inside a script follows the same pattern as `edgectl token`: regis
 |---|---|
 | `~/.edge-pilot/sessions/NAME.json` | Session record (pid, port, user data dir, current tab) |
 | `~/.edge-pilot/sessions/NAME.tokens.json` | Captured headers, mode 600, deleted by `stop` |
+| `~/.edge-pilot/tokens.json` | Tokens captured with `token --keep`, mode 600, kept after `stop`; expired ones are dropped on the next write, `tokens --forget KEY` deletes one |
+| `~/.edge-pilot/aliases.json` | Profile aliases from `edgectl alias` |
 | `~/.edge-pilot/profiles/NAME/` | Persistent profile; delete the folder to forget its login |
 | `<tmp>/edge-pilot-clone-*` | Clone and fresh user data dirs, deleted by `stop` or `gc` |
 | `~/.edge-pilot/extension/` | The bridge extension to load with "Load unpacked" |

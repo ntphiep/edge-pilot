@@ -2,8 +2,8 @@
 
 Claude Code plugin that lets Claude drive Microsoft Edge (or Chrome) with your real logins, on Windows, Linux and macOS. It ships:
 
-- `edgectl`, a dependency-free Node CLI (on the Bash tool's PATH while the plugin is enabled): sessions on a clone of a real profile, on a persistent automation profile, or on the user's running browser itself (real mode, through the bundled bridge extension); token capture, in-page `fetch`, network recording, screenshots, PDF, downloads, cookies, and a read-only guard;
-- the `edge-pilot:browser` skill, which tells Claude when to use which method, the safety rules, and recipes for Outlook, Teams, SharePoint/OneDrive, Jira/Confluence, Power BI, WhatsApp Web, Power Automate and Facebook.
+- `edgectl`, a dependency-free Node CLI (on the Bash tool's PATH while the plugin is enabled): sessions on a clone of a real profile, on a persistent automation profile, or on the user's running browser itself (real mode, through the bundled bridge extension); token capture (kept across sessions on request), in-page `fetch`, profile aliases, network recording, screenshots, PDF, downloads, cookies, and a read-only guard;
+- the `edge-pilot:browser` skill, which tells Claude when to use which method, the safety rules, and recipes for Outlook, Teams, SharePoint/OneDrive (files, lists, Excel for the web), Jira/Confluence, Power BI, Business Central, Travel Compositor, WhatsApp Web, Power Automate and Facebook.
 
 UI work (snapshot, click, fill) goes through [agent-browser](https://www.npmjs.com/package/agent-browser) attached to the same browser via `edgectl ab ...`.
 
