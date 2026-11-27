@@ -131,9 +131,9 @@ export class Page {
     if (/^\d+$/.test(String(wait))) await sleep(Number(wait));
   }
 
-  async evaluate(expression, { timeoutMs = 120000 } = {}) {
+  async evaluate(expression, { timeoutMs = 120000, contextId } = {}) {
     const r = await withTimeout(this.send('Runtime.evaluate', {
-      expression, awaitPromise: true, returnByValue: true, userGesture: true,
+      expression, awaitPromise: true, returnByValue: true, userGesture: true, ...(contextId ? { contextId } : {}),
     }), timeoutMs, 'Runtime.evaluate');
     if (r.exceptionDetails) {
       const d = r.exceptionDetails;

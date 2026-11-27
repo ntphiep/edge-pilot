@@ -48,9 +48,11 @@ Commands act on the session's current tab: the last tab edgectl or `ab` used. `-
 | Command | What it does |
 |---|---|
 | `tabs` | `[{i, id, current, title, url}]` |
-| `open URL [--new] [--wait load\|domcontentloaded\|none\|MS]` | Navigate; prints final url and title |
+| `open URL [--new] [--wait load\|domcontentloaded\|none\|MS]` | Navigate; prints final url and title. A failed page load is retried once when the host answers a TLS handshake from this machine, otherwise the error is `NETWORK` |
 | `close-tab [--tab T]` | Close a tab |
-| `eval JS\|@file.js\|- [--url URL] [--timeout S]` | Evaluate in the page (promises awaited), print the JSON value |
+| `eval JS\|@file.js\|- [--url URL] [--timeout S] [--frame URL_RE]` | Evaluate in the page (promises awaited), print the JSON value. `--frame` evaluates in the iframe whose URL matches (Excel and Word Online keep their UI in one); cross-origin iframes only in headless sessions |
+| `wait JS\|@file.js\|- [--stable N] [--every MS] [--timeout S]` | Poll until the expression is truthy `N` times in a row (default 1, every 500 ms, 60 s). Errors while the document is replaced (sign-in redirects, navigation) count as not ready. Ends with `WAIT_TIMEOUT`, or `LOGIN_NEEDED` when the tab sits on a sign-in page |
+| `send METHOD [JSON\|@file.json] [--root]` | Raw DevTools command on the tab, or on the browser with `--root` (for example `Browser.grantPermissions` for the clipboard). Overrides tied to the DevTools session (`Emulation.*`, `Network.emulateNetworkConditions`) end when the command exits: use a script on `edgectl cdp` for those |
 | `shot FILE [--url U] [--full] [--selector CSS] [--width W --height H]` | PNG or JPEG (by extension) |
 | `pdf FILE [--url U]` | Print to PDF (headless only) |
 | `cookies [--domain D] [--url U] [--format json\|netscape\|header]` | Cookies of the session; `header` gives a `Cookie:` value for `--url` |
@@ -71,7 +73,7 @@ edgectl fetch 'https://teams.cloud.microsoft/api/chatsvc/apac/v1/users/ME/conver
 | `token --match RE [--url PAGE] [--header H]... [--keep-header H]... [--save KEY] [--reuse] [--timeout S] [--print] [--new]` | Listen on the tab (after opening `--url`) for the first request whose URL matches RE and carries every `--header` (default `authorization`). Saves the headers under KEY (default: the request host) in `~/.edge-pilot/sessions/NAME.tokens.json` (mode 600) and prints them masked with the decoded JWT `aud`, `scp`, `exp`, `upn`. `--keep-header` stores extra headers of the same request when present. `--reuse` returns the saved token while it has more than 2 minutes left |
 | `tokens [--print]` | Saved tokens of the session |
 | `fetch URL [-X METHOD] [-H "K: V"]... [-d DATA\|@file\|-] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers] [--via page\|node]` | HTTP request with the session's cookies. Default method GET, or POST with `-d`. Body on stdout, `HTTP <status>` on stderr (`--headers` prints status and response headers as JSON on stderr). `-o FILE` saves binary content and prints `{status, contentType, bytes, out}`. Exit 1 when the status is 400 or more |
-| `net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--bodies-all]` | Record requests for N seconds (default 15): one JSON line each with method, url, type, status, mime, postData. `--bodies DIR` saves XHR/fetch text bodies |
+| `net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--bodies-all]` | Record requests for N seconds (default 15): one JSON line each with method, url, type, status, mime, postData (first 2000 characters, secrets masked). `--bodies DIR` saves XHR/fetch text bodies as `NNN-*.txt` and the whole body of each request that has one as `NNN-*.request.txt` (field `postFile`, mode 600, secrets included), so a request can be replayed with `fetch -d @file` |
 
 How `fetch` reaches the server: inside a tab whose origin matches the URL (opening one when needed, so cookies and CORS behave like the app); when the page cannot reach it (CORS), it retries on the origin the app redirected to, then sends the request from Node with the session cookies. In a `--readonly` session a non-GET request never falls back to Node.
 

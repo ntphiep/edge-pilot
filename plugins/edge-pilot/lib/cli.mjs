@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import tls from 'node:tls';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CDP, sleep } from './cdp.mjs';
@@ -14,9 +15,9 @@ import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 import { installBridge, uninstallBridge, listBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
-const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'open']);
+const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'open', 'root']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
 const SHORT = { s: 'session', X: 'method', H: 'H', d: 'data', o: 'out', h: 'help' };
 
@@ -128,6 +129,43 @@ function redact(body) {
     .replace(new RegExp(`((?:^|&)${SECRET_KEY}=)[^&]*`, 'gi'), '$1***');
 }
 
+// Pages web apps redirect to when the login of the profile expired.
+const LOGIN_RE = /login\.microsoftonline|login\.live|login\.windows\.net|accounts\.google|facebook\.com\/login|\/login|signin|sso/i;
+
+// '' when a TLS handshake with host:443 completes from this machine, else why not. A page load that failed on a
+// reachable host is worth one retry; on an unreachable one it is not.
+function reachable(host, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const sock = tls.connect({ host, port: 443, servername: host, timeout: timeoutMs }, () => { sock.end(); resolve(''); });
+    sock.on('timeout', () => { sock.destroy(); resolve(`no answer within ${timeoutMs / 1000} s`); });
+    sock.on('error', (e) => resolve(e.code || e.message));
+  });
+}
+
+// Where to evaluate: the page, or its frame whose URL matches frameRe. A cross-origin iframe is a target of its own;
+// a same-origin frame is reached through its default execution context.
+async function evalTarget(c, p, frameRe) {
+  if (!frameRe) return { page: p };
+  const re = new RegExp(frameRe);
+  const { targetInfos } = await c.send('Target.getTargets').catch(() => ({ targetInfos: [] }));
+  const oopif = targetInfos.find((t) => t.type === 'iframe' && re.test(t.url));
+  if (oopif) return { page: await c.attach(oopif.targetId) };
+  const { frameTree } = await p.send('Page.getFrameTree');
+  const frames = [];
+  (function walk(n) { frames.push(n.frame); (n.childFrames || []).forEach(walk); })(frameTree);
+  const f = frames.find((x) => re.test(x.url));
+  if (!f) {
+    const all = [...frames.map((x) => x.url), ...targetInfos.filter((t) => t.type === 'iframe').map((t) => t.url)];
+    throw new PilotError('NO_FRAME', `no frame matches /${frameRe}/; frames: ${all.join(' | ')}`);
+  }
+  const ctxs = [];
+  const off = p.on((m, e) => { if (m === 'Runtime.executionContextCreated') ctxs.push(e.context); });
+  await p.send('Runtime.enable'); await sleep(200); off();
+  const ctx = ctxs.find((x) => x.auxData?.frameId === f.id && x.auxData?.isDefault);
+  if (!ctx) throw new PilotError('NO_FRAME', `frame ${f.url} has no script context in this page: not loaded yet, or a cross-origin iframe in real mode (reachable in headless sessions only)`);
+  return { page: p, contextId: ctx.id };
+}
+
 const cmds = {};
 
 cmds.help = () => out(`edgectl ${VERSION}: drive Edge/Chrome over CDP with your real logins.
@@ -150,14 +188,19 @@ Sessions
 
 Page work (-s NAME picks the session; default: the only running one)
   tabs | open URL [--new] [--wait load|domcontentloaded|none|MS] | close-tab [--tab T]
-  eval JS|@file.js [--tab T]          run JS in the page, print the JSON value
+  eval JS|@file.js [--tab T] [--frame URL_RE]
+                                      run JS in the page (or one of its iframes), print the JSON value
+  wait JS|@file.js [--stable N] [--every MS] [--timeout S]
+                                      poll until JS is truthy N times in a row, across navigations
+  send METHOD [JSON|@file] [--root]   raw DevTools command on the tab (--root: on the browser)
   fetch URL [-X M] [-H 'K: V']... [-d DATA|@file] [--token KEY] [--from PAGE_URL] [-o FILE] [--headers] [--timeout S]
                                       HTTP from inside the page: cookies, CORS and captured tokens
   token [--url PAGE] --match RE [--header authorization]... [--save KEY] [--reuse] [--timeout S] [--print]
                                       capture auth headers the web app sends
   tokens [--print]                    saved tokens of the session
   net [--url U] [--match RE] [--seconds N] [--bodies DIR] [--all-tabs]
-                                      record requests (tab + its workers) to discover APIs
+                                      record requests (tab + its workers) to discover APIs;
+                                      with --bodies also the full request bodies (NNN-*.request.txt)
   shot FILE [--url U] [--full] [--selector CSS] | pdf FILE [--url U]
   cookies [--domain D] [--format json|netscape|header --url U]
   download --url U | --click CSS [--dir D] [--timeout S]
@@ -296,8 +339,43 @@ cmds.tabs = (pos, opt) => withSession(opt, async (s, c) => {
 cmds.open = (pos, opt) => withSession(opt, async (s, c) => {
   if (!pos[0]) throw new PilotError('USAGE', 'usage: edgectl open URL [--new] [--wait load|domcontentloaded|none|MS]');
   const p = await getPage(c, s, opt);
-  await p.goto(pos[0], { wait: opt.wait || 'load' });
+  try {
+    await p.goto(pos[0], { wait: opt.wait || 'load' });
+  } catch (e) {
+    if (!/net::ERR_|timeout/i.test(e.message)) throw e;
+    const host = new URL(pos[0]).hostname;
+    const why = await reachable(host);
+    if (why) throw new PilotError('NETWORK', `${e.message}; ${host} is not reachable from this machine either (${why}): check the network, VPN or proxy`);
+    await p.goto(pos[0], { wait: opt.wait || 'load' }); // the host answers: one more try of the page load
+  }
   out({ tab: p.targetId.slice(0, 8), url: await p.url(), title: await p.evaluate('document.title') });
+});
+
+// Poll a JS expression until it is truthy (--stable N times in a row), across navigations and sign-in redirects.
+cmds.wait = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!pos[0]) throw new PilotError('USAGE', 'usage: edgectl wait JS|@file.js [--stable N] [--every MS] [--timeout S] [--tab T]');
+  const expr = readArg(pos[0]);
+  const stable = Number(opt.stable) || 1; const every = Number(opt.every) || 500;
+  const t0 = Date.now(); const end = t0 + (Number(opt.timeout) || 60) * 1000;
+  const p = await getPage(c, s, opt);
+  let calm = 0; let last; let lastErr = null;
+  while (Date.now() < end) {
+    try { last = await p.evaluate(expr, { timeoutMs: 15000 }); lastErr = null; calm = last ? calm + 1 : 0; }
+    catch (e) { lastErr = e.message; calm = 0; } // the document is being replaced, or the element is not there yet
+    if (calm >= stable) { out({ ready: true, value: last, url: await p.url().catch(() => null), ms: Date.now() - t0 }); return; }
+    await sleep(every);
+  }
+  const url = await p.url().catch(() => null);
+  if (url && LOGIN_RE.test(url)) throw new PilotError('LOGIN_NEEDED', `the page is on a sign-in page (${url}); the profile has to log in again`);
+  throw new PilotError('WAIT_TIMEOUT', `not ready after ${opt.timeout || 60} s; last value ${JSON.stringify(last)}${lastErr ? `, last error ${lastErr}` : ''}; page ${url}`);
+});
+
+// A raw DevTools command on the tab, or on the browser with --root. Overrides tied to the DevTools session
+// (Emulation.*, Network.emulateNetworkConditions) end when this command exits; use a script on `edgectl cdp` for those.
+cmds.send = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!pos[0]) throw new PilotError('USAGE', 'usage: edgectl send METHOD [JSON|@file.json] [--root] [--tab T]');
+  const params = pos[1] ? JSON.parse(readArg(pos[1])) : {};
+  out((opt.root ? await c.send(pos[0], params) : await (await getPage(c, s, opt)).send(pos[0], params)) ?? {});
 });
 
 cmds['close-tab'] = (pos, opt) => withSession(opt, async (s, c) => {
@@ -309,7 +387,8 @@ cmds['close-tab'] = (pos, opt) => withSession(opt, async (s, c) => {
 cmds.eval = (pos, opt) => withSession(opt, async (s, c) => {
   const p = await getPage(c, s, opt);
   if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
-  const v = await p.evaluate(readArg(pos[0]), { timeoutMs: (Number(opt.timeout) || 120) * 1000 });
+  const t = await evalTarget(c, p, opt.frame);
+  const v = await t.page.evaluate(readArg(pos[0]), { timeoutMs: (Number(opt.timeout) || 120) * 1000, contextId: t.contextId });
   out(v === undefined ? 'undefined' : v);
 });
 
@@ -351,6 +430,8 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
   const fetchMs = (Number(opt.timeout) || 60) * 1000;
   if (opt.data !== undefined) init.body = readArg(opt.data);
   const p = await pageForOrigin(c, s, opt, url);
+  const at = await p.url().catch(() => '');
+  if (LOGIN_RE.test(at)) throw new PilotError('LOGIN_NEEDED', `the tab for ${new URL(url).origin} is on a sign-in page (${at}); the profile has to log in again`);
   let r = opt.via === 'node' ? { status: 0, error: 'skipped' } : await p.call(FETCH_JS, url, init, !!opt.out, fetchMs);
   const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase());
   if (r.status === 0 && s.readonly && unsafe) throw new PilotError('READONLY', `${init.method} ${url} failed inside a read-only session (the guard blocks it; add --allow at start to permit)`);
@@ -385,6 +466,9 @@ cmds.fetch = (pos, opt) => withSession(opt, async (s, c) => {
     }
   }
   if (r.status === 0) throw new PilotError('FETCH_FAILED', `fetch ${url}: ${r.error}`);
+  if (r.status === 401 || r.status === 403) {
+    info(`note: HTTP ${r.status}: ${opt.token ? `token "${opt.token}"` : 'the login'} expired or lacks access; capture the token again (edgectl token ... --save KEY) or start a new session`);
+  }
   if (opt.out) {
     const buf = Buffer.from(r.b64, 'base64');
     fs.mkdirSync(path.dirname(path.resolve(opt.out)), { recursive: true });
@@ -454,7 +538,7 @@ cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
   });
   if (!found) {
     const where = await p.url().catch(() => '?');
-    const login = /login\.microsoftonline|login\.live|accounts\.google|\/login|signin|sso/i.test(where);
+    const login = LOGIN_RE.test(where);
     throw new PilotError(login ? 'LOGIN_NEEDED' : 'TOKEN_NOT_FOUND',
       login ? `the page is on a login screen (${where}); refresh the login: edgectl login <persistent-name> --url ${opt.url || where}, or log in with the real browser and start a new clone`
         : `no request matching /${opt.match}/ with header(s) ${want.join(', ')} within the timeout; last page ${where}. Try: edgectl net --url ${opt.url || where} --seconds 20`);
@@ -482,7 +566,13 @@ cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
   net.on((m, e, sid) => {
     if (m === 'Network.requestWillBeSent') {
       if (re && !re.test(e.request.url)) return;
-      reqs.set(e.requestId, { method: e.request.method, url: e.request.url, type: e.type, postData: redact(e.request.postData?.slice(0, 2000)) });
+      const r = { n: ++n, method: e.request.method, url: e.request.url, type: e.type, postData: redact(e.request.postData?.slice(0, 2000)) };
+      reqs.set(e.requestId, r);
+      if (opt.bodies && e.request.hasPostData) { // the whole request body, to replay a request (secrets included: mode 600)
+        r.postFile = path.join(opt.bodies, `${String(r.n).padStart(3, '0')}-${slug(new URL(r.url).host + new URL(r.url).pathname).slice(0, 80)}.request.txt`);
+        pendingBodies.push((e.request.postData !== undefined ? Promise.resolve(e.request) : c.send('Network.getRequestPostData', { requestId: e.requestId }, sid))
+          .then((d) => fs.writeFileSync(r.postFile, d.postData, { mode: 0o600 })).catch(() => { delete r.postFile; }));
+      }
     } else if (m === 'Network.responseReceived') {
       const r = reqs.get(e.requestId); if (!r) return;
       Object.assign(r, { status: e.response.status, mime: e.response.mimeType });
@@ -490,7 +580,7 @@ cmds.net = (pos, opt) => withSession(opt, async (s, c) => {
       const r = reqs.get(e.requestId); if (!r) return;
       reqs.delete(e.requestId);
       if (opt.bodies && /json|text|xml|javascript/.test(r.mime || '') && (opt['bodies-all'] || ['XHR', 'Fetch'].includes(r.type))) {
-        const file = path.join(opt.bodies, `${String(++n).padStart(3, '0')}-${slug(new URL(r.url).host + new URL(r.url).pathname).slice(0, 80)}.txt`);
+        const file = path.join(opt.bodies, `${String(r.n).padStart(3, '0')}-${slug(new URL(r.url).host + new URL(r.url).pathname).slice(0, 80)}.txt`);
         pendingBodies.push(c.send('Network.getResponseBody', { requestId: e.requestId }, sid)
           .then((b) => { fs.writeFileSync(file, b.base64Encoded ? Buffer.from(b.body, 'base64') : b.body, { mode: 0o600 }); r.body = file; })
           .catch(() => {}).then(() => out(JSON.stringify(r))));

@@ -46,6 +46,9 @@ edgectl stop work                                 # always stop: clones hold coo
 
 - `edgectl fetch` runs inside a tab of the target origin, so cookies and CORS behave like the app. If the app redirected to another origin (outlook.office.com to outlook.cloud.microsoft), fetch retries on the page origin, then from Node with the session cookies. `--via page|node` forces one path.
 - `edgectl token --reuse --save KEY` returns the saved token while it is valid, so loops do not reopen the app.
+- `fetch` notes 401/403 as an expired token or login and refuses with `LOGIN_NEEDED` when the app's tab sits on a sign-in page: start a new session (Windows copies the running Edge's cookies at start) instead of retrying.
+- Wait for app state with `edgectl wait 'JS condition' --stable 2`, not fixed sleeps; it survives sign-in redirects.
+- Infinite-scroll feeds often stop loading in automation; record the feed's own query with `net --bodies` and replay it with the next cursor (`references/recipes/facebook.md`).
 - `edgectl ab ...` keeps agent-browser and edgectl on the same tab in both directions.
 - `edgectl open URL --new` gives each sub-task its own tab; `edgectl tabs` lists them.
 - Headless sessions send a normal desktop user agent; `--ua keep` disables that.

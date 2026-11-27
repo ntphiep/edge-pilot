@@ -14,6 +14,8 @@ edgectl token --new --url https://teams.cloud.microsoft/ --match '/api/csa/' --s
 - Open `teams.cloud.microsoft` directly: `teams.microsoft.com/v2/` redirects there only after about 40 seconds, and the new app sends no `x-skypetoken`.
 - The chatsvc token audience is `https://ic3.teams.office.com`, the csa token `https://chatsvcagg.teams.microsoft.com`. Replay the kept `clientinfo` / `behavioroverride` / `x-ms-client-version` headers when present (`--token teams` sends every saved header).
 - One tenant per profile: the token reads the chats of the account signed in to that profile.
+- A skype token, when an API asks for one: capture the header of `/api/authsvc/` as well (`--match '/api/authsvc/' --save authsvc`), then `POST https://teams.microsoft.com/api/authsvc/v1.0/authz` with `--token authsvc`; the reply holds `tokens.skypeToken`. From a production collector on the classic host, not re-run with edgectl.
+- Collectors that run unattended report "login needed" when the chatsvc request never comes or the reply is 401; `edgectl fetch` notes 401 and `edgectl token` ends with `LOGIN_NEEDED` on a sign-in page.
 
 ## Read (GET only, read markers do not move)
 

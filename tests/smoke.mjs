@@ -18,7 +18,10 @@ const noReal = process.argv.includes('--no-real');
 const PAGE = `<!doctype html><title>Smoke</title><h1 id="h">hello</h1>
 <a id="dl" href="/file.txt" download>download</a>
 <script>fetch('/api/data', { headers: { Authorization: 'Bearer test-token-1234567890' } });
-new Worker('/worker.js');</script>`;
+new Worker('/worker.js');
+fetch('/api/echo', { method: 'POST', body: 'request-body-42' }).catch(() => {});
+setTimeout(() => { document.body.dataset.ready = '1'; }, 1500);</script>
+<iframe src="/inner"></iframe>`;
 // Web apps such as Teams call their APIs from workers; token capture must see those requests too.
 const WORKER = `fetch('/api/worker', { headers: { Authorization: 'Bearer worker-token-0987654321' } });`;
 
@@ -27,6 +30,10 @@ const server = http.createServer((req, res) => {
   if (req.url === '/api/data') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || null, method: req.method })); }
   if (req.url === '/worker.js') { res.setHeader('content-type', 'text/javascript'); return res.end(WORKER); }
   if (req.url === '/api/worker') { res.setHeader('content-type', 'application/json'); return res.end('{"worker":true}'); }
+  if (req.url === '/inner') { res.setHeader('content-type', 'text/html'); return res.end('<p id="in">inner</p>'); }
+  if (req.url === '/x') { res.setHeader('content-type', 'text/html'); return res.end(`<title>X</title><iframe src="http://localhost:${server.address().port}/inner"></iframe>`); }
+  if (req.url === '/api/echo') { res.setHeader('content-type', 'application/json'); return res.end('{"echo":true}'); }
+  if (req.url === '/api/denied') { res.statusCode = 401; return res.end('{}'); }
   if (req.url === '/file.txt') { res.setHeader('content-disposition', 'attachment; filename="file.txt"'); return res.end('file body'); }
   res.statusCode = 404; res.end('no');
 });
@@ -74,6 +81,31 @@ async function suite(mode) {
     ck('cookies', cookies.some((c) => c.name === 'sid'), JSON.stringify(cookies));
     const nt = await run(['net', '--url', `${BASE}/`, '--seconds', '3', '--match', 'api/data', '-s', S]);
     ck('net records API call', nt.stdout.includes('/api/data'), nt.stdout);
+    const bodies = path.join(TMP, `net-${mode}`);
+    const nb = await run(['net', '--url', `${BASE}/`, '--seconds', '3', '--match', 'api/echo', '--bodies', bodies, '-s', S]);
+    const nbf = nb.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.postFile);
+    ck('net saves the full request body', nbf && fs.readFileSync(nbf.postFile, 'utf8') === 'request-body-42', nb.stdout);
+    await run(['open', `${BASE}/`, '-s', S]);
+    const wt = json(await run(['wait', 'document.body.dataset.ready === "1"', '--timeout', '15', '-s', S]));
+    ck('wait for a condition', wt.ready === true, JSON.stringify(wt));
+    const fr0 = await run(['eval', 'document.getElementById("in").textContent', '--frame', '/inner', '-s', S]);
+    ck('eval in an iframe', fr0.stdout.trim() === 'inner', fr0.stdout + fr0.stderr);
+    await run(['open', `${BASE}/x`, '-s', S]);
+    await run(['wait', 'document.querySelector("iframe") && true', '--timeout', '10', '-s', S]);
+    await new Promise((r) => setTimeout(r, 1000));
+    const fr1 = await run(['eval', 'document.getElementById("in").textContent', '--frame', '^http://localhost', '-s', S], { allowFail: mode === 'real' });
+    if (mode === 'real') ck('cross-origin iframe refused with NO_FRAME', /NO_FRAME/.test(fr1.stderr), fr1.stdout + fr1.stderr);
+    else ck('eval in a cross-origin iframe', fr1.stdout.trim() === 'inner', fr1.stdout + fr1.stderr);
+    await run(['open', `${BASE}/`, '-s', S]);
+    const sd = json(await run(['send', 'Runtime.evaluate', '{"expression":"1+2","returnByValue":true}', '-s', S]));
+    ck('send a raw DevTools command', sd.result?.value === 3, JSON.stringify(sd));
+    const dn = await run(['fetch', `${BASE}/api/denied`, '-s', S], { allowFail: true });
+    ck('fetch 401 explains the expired login', /note: HTTP 401/.test(dn.stderr), dn.stderr);
+    if (mode === 'fresh') {
+      const ne = await run(['open', 'https://edge-pilot-smoke.invalid/', '-s', S], { allowFail: true });
+      ck('open on an unreachable host reports the network', /NETWORK/.test(ne.stderr), ne.stderr);
+      await run(['open', `${BASE}/`, '-s', S]);
+    }
     const shot = json(await run(['shot', path.join(TMP, `${mode}.png`), '--full', '-s', S]));
     ck('screenshot', fs.statSync(shot.out).size > 1000);
     const pdf = json(await run(['pdf', path.join(TMP, `${mode}.pdf`), '-s', S]));
