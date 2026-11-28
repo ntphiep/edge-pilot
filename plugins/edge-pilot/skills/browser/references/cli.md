@@ -18,7 +18,8 @@ All commands print JSON on stdout (except `fetch`, which prints the response bod
 | `import NAME --profile PROFILE [--full]` | Copy a real profile into persistent profile NAME (the browser must be closed; on Windows cookies do not carry over) |
 | `persist` | Persistent profiles and what they are linked to |
 | `bridge install [--browser edge\|chrome] [--open]` | Copy the bridge extension to `~/.edge-pilot/extension` and register its native messaging host (registry on Windows, `NativeMessagingHosts` folder elsewhere). `--open` opens the extensions page. The user then loads the extension once per profile |
-| `bridge status` | Connected browser profiles (account, browser version, open scopes) |
+| `bridge status` | Connected browser profiles (account, browser version, open scopes); the control token is left out, and `next` appears when the extension or host is older than edgectl |
+| `bridge reload` | Make each connected extension load its files again from disk and wait for its new host; run after a plugin update and `bridge install`. An extension older than 0.5.1 cannot reload itself: Reload it by hand once |
 | `bridge uninstall` | Remove the host registration and the copied files; the extension is removed from the extensions page by hand |
 
 `start` options:

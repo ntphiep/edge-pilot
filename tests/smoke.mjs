@@ -234,8 +234,14 @@ try {
   await suite('fresh');
   if (!noReal) {
     realChild = await realBrowser();
-    if (realChild) await suite('real');
-    else console.log('skip real mode (the browser did not load the bridge extension)');
+    if (realChild) {
+      await suite('real');
+      const st = JSON.parse((await run(['bridge', 'status'])).stdout);
+      check('[bridge] status hides the control token', st.connected.length && st.connected.every((b) => !('token' in b)), JSON.stringify(st.connected));
+      const rl = JSON.parse((await run(['bridge', 'reload'])).stdout);
+      const back = rl.connected.find((b) => b.pid !== st.connected[0].pid);
+      check('[bridge] reload restarts extension and host', rl.reloaded[0]?.sent && back && !('token' in back), JSON.stringify(rl));
+    } else console.log('skip real mode (the browser did not load the bridge extension)');
   }
 } finally {
   if (realChild) { try { process.kill(process.platform.startsWith('win') ? realChild.pid : -realChild.pid); } catch { realChild.kill(); } }

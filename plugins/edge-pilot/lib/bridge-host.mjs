@@ -12,7 +12,7 @@ import fsp from 'node:fs/promises';
 import { acceptUpgrade, localRequestAllowed } from './wsserver.mjs';
 import { pilotHome } from './platform.mjs';
 
-const HOST_VERSION = '0.5.0';
+const HOST_VERSION = '0.5.1';
 const MAX_TO_EXT = 1024 * 1024 - 1024; // Chromium limit for one message from the host is 1 MB
 const BRIDGES = path.join(pilotHome(), 'bridges');
 const PAGE = '\u0000page'; // session key of a page-level WebSocket client (messages without sessionId)
@@ -592,6 +592,10 @@ const control = http.createServer(async (req, res) => {
       await refreshTargets();
       const want = u.searchParams.get('url');
       return json(res, 200, { found: [...targets.values()].some((t) => t.url === want) });
+    }
+    if (req.method === 'POST' && u.pathname === '/edge-pilot/reload') {
+      await ext('reload', {});
+      return json(res, 200, { reloading: true });
     }
     if (req.method === 'POST' && u.pathname === '/edge-pilot/label') {
       const b = await readBody(req);

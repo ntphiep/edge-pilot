@@ -131,6 +131,11 @@ const ops = {
     const d = list.find((x) => x.url === url || x.finalUrl === url);
     return d ? { filename: d.filename, state: d.state, bytes: d.bytesReceived } : { filename: null };
   },
+  // Load the extension files again from disk (after a plugin update); the host restarts with it.
+  reload() {
+    setTimeout(() => chrome.runtime.reload(), 100);
+    return {};
+  },
   async readonly({ key, windowId, allow }) {
     for (const re of allow || []) {
       const r = await chrome.declarativeNetRequest.isRegexSupported({ regex: re });

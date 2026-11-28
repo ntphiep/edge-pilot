@@ -51,7 +51,7 @@ edgectl start s1 --mode real --profile me@company.com
 - The local endpoints need a token that is part of the session's CDP URL, and refuse any request that carries an Origin header (web pages, other extensions).
 - Not available: the `Browser` domain (except version and downloads), creating browser contexts, clearing cookies, and pages the extension may not touch (`edge://`, other extensions, the Web Store).
 - Downloads started by a tab of the session land in the browser's download folder first and are then moved to `--dir`; downloads of the user's other tabs are left alone. If the browser asks where to save each file, that dialog appears.
-- The extension needs Developer mode because it is not published in a store. `edgectl bridge install` after a plugin update refreshes the host; a changed extension needs a click on Reload in the extensions page.
+- The extension needs Developer mode because it is not published in a store. After a plugin update run `edgectl bridge install` then `edgectl bridge reload`: the extension loads its new files and its host restarts, with no click (an extension older than 0.5.1 needs one click on Reload first).
 
 ### Profile data that some sites need
 

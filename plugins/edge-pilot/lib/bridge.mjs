@@ -93,6 +93,27 @@ async function control(b, p, body) {
   return j;
 }
 
+// Make every connected extension load its files again from disk (after a plugin update and bridge install), then
+// wait until each one is back with a new host. An extension older than 0.5.1 has no reload: Reload it by hand once.
+export async function reloadBridges({ waitMs = 20000 } = {}) {
+  const before = await listBridges();
+  const results = [];
+  for (const b of before) {
+    try { await control(b, '/edge-pilot/reload', {}); results.push({ account: b.email, pid: b.pid, sent: true }); } catch (e) {
+      results.push({ account: b.email, pid: b.pid, sent: false, error: e.message,
+        next: `extension ${b.extVersion} cannot reload itself: click Reload on edge-pilot bridge in the extensions page, or restart the browser` });
+    }
+  }
+  const waiting = new Set(results.filter((r) => r.sent).map((r) => r.pid));
+  let after = [];
+  for (let t = 0; t <= waitMs; t += 1000) {
+    after = await listBridges();
+    if ([...waiting].every((pid) => !after.some((x) => x.pid === pid)) && after.length >= before.length) break;
+    await sleep(1000);
+  }
+  return { reloaded: results, connected: after.map(({ token, ...x }) => x) };
+}
+
 // Bridges whose host answers. A record is removed only when its host process is gone; a busy host is skipped.
 export async function listBridges() {
   if (!fs.existsSync(BRIDGES())) return [];

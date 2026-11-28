@@ -13,9 +13,9 @@ import {
 } from './session.mjs';
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
-import { installBridge, uninstallBridge, listBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
+import { installBridge, uninstallBridge, listBridges, reloadBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'kept', 'open', 'root']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
@@ -209,7 +209,7 @@ Sessions
                                       --for links it to a real profile (needed on Windows)
   import NAME --profile P [--full]    seed a persistent profile from a real one (browser closed)
   persist                             list persistent profiles
-  bridge install [--browser edge|chrome] [--open] | bridge status | bridge uninstall
+  bridge install [--browser edge|chrome] [--open] | bridge status | bridge reload | bridge uninstall
                                       bridge extension for --mode real (load it once per profile)
 
 Page work (-s NAME picks the session; default: the only running one)
@@ -357,11 +357,15 @@ cmds.bridge = async (pos, opt) => {
       'use it with: edgectl start <name> --mode real [--profile <account>]',
     ] });
   } else if (sub === 'status') {
-    const bridges = await listBridges();
-    out({ extensionDir: extensionDir(), extensionId: EXTENSION_ID, connected: bridges });
+    const connected = (await listBridges()).map(({ token, ...b }) => b); // the control token stays in ~/.edge-pilot/bridges
+    const stale = connected.filter((b) => b.extVersion !== VERSION || b.hostVersion !== VERSION);
+    out({ extensionDir: extensionDir(), extensionId: EXTENSION_ID, connected,
+      ...(stale.length ? { next: `extension or host older than edgectl ${VERSION}: edgectl bridge install, then edgectl bridge reload` } : {}) });
+  } else if (sub === 'reload') {
+    out(await reloadBridges());
   } else if (sub === 'uninstall') {
     out(uninstallBridge({ browsers }));
-  } else throw new PilotError('USAGE', 'usage: edgectl bridge install|status|uninstall [--browser edge|chrome]');
+  } else throw new PilotError('USAGE', 'usage: edgectl bridge install|status|reload|uninstall [--browser edge|chrome]');
 };
 
 cmds.ls = async () => {
