@@ -351,7 +351,8 @@ async function startReal(name, b, o, warnings) {
   try { found = await findBridge({ browser: b.name, profile: o.profile, launch: o.launch !== false }); }
   catch (e) { throw new PilotError(e.code || 'NO_BRIDGE', e.message || bridgeSetupHelp(b.name)); }
   const { bridge, profile, marker } = found;
-  const sc = await openScope(bridge, { name, allTabs: !!o.allTabs, url: o.url, adoptUrl: marker });
+  // The session window opens minimized, so it does not cover the user's work; --headed shows it.
+  const sc = await openScope(bridge, { name, allTabs: !!o.allTabs, url: o.url, adoptUrl: marker, state: o.headed ? undefined : 'minimized' });
   if (o.readonly) {
     try { await readonlyScope(bridge, name, o.allow || []); }
     catch (e) { await closeScope(bridge, name).catch(() => {}); throw new PilotError('GUARD_FAILED', e.message); }

@@ -12,7 +12,7 @@ import fsp from 'node:fs/promises';
 import { acceptUpgrade, localRequestAllowed } from './wsserver.mjs';
 import { pilotHome } from './platform.mjs';
 
-const HOST_VERSION = '0.5.2';
+const HOST_VERSION = '0.5.3';
 const MAX_TO_EXT = 1024 * 1024 - 1024; // Chromium limit for one message from the host is 1 MB
 const BRIDGES = path.join(pilotHome(), 'bridges');
 const PAGE = '\u0000page'; // session key of a page-level WebSocket client (messages without sessionId)
@@ -537,7 +537,7 @@ function scopeServer(scope) {
 
 // adoptUrl: the tab edgectl opened when it had to start the profile; its window becomes the session window when
 // it holds nothing else, otherwise the tab is closed and a new window is used.
-async function openScope({ name, all = false, url, focused = false, adoptUrl }) {
+async function openScope({ name, all = false, url, focused = false, adoptUrl, state }) {
   const old = scopes.get(name);
   if (old) return describe(old, true);
   const scope = { name, all: !!all, windowId: null, clients: new Set(), known: new Map(), browserId: crypto.randomUUID(), port: 0, server: null,
@@ -552,7 +552,7 @@ async function openScope({ name, all = false, url, focused = false, adoptUrl }) 
   if (adopted) {
     scope.windowId = adopted.windowId;
     if (url) await ext('navigate', { targetId: adopted.targetId, url }).catch(() => {});
-  } else if (!scope.all) scope.windowId = (await ext('newWindow', { url: url || 'about:blank', focused })).windowId;
+  } else if (!scope.all) scope.windowId = (await ext('newWindow', { url: url || 'about:blank', focused, state })).windowId;
   scope.server = scopeServer(scope);
   await new Promise((r) => scope.server.listen(0, '127.0.0.1', r));
   scope.port = scope.server.address().port;

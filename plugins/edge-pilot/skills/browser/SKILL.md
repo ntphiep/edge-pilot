@@ -18,7 +18,7 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 | Click, type, read what is on screen | `edgectl ab snapshot -i`, then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |
 | Long or repeated flow | A script that connects to `edgectl cdp` (Playwright `connect_over_cdp`) - see `references/sessions.md` |
 | Visual proof | `edgectl shot file.png --full`, `edgectl shot file.png --selector "#main"`, `edgectl pdf file.pdf` |
-| Needs the user's own logins now (Windows above all), or a tab the user already has open | `edgectl start s1 --mode real --profile <account>` (a window of the user's browser), add `--all-tabs` for the user's existing tabs |
+| Needs the user's own logins now (Windows above all), or a tab the user already has open | `edgectl start s1 --mode real --profile <account>` (a minimized window of the user's browser; `--headed` shows it), add `--all-tabs` for the user's existing tabs |
 
 ## Start, work, stop
 

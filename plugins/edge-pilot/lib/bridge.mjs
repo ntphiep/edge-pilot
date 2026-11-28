@@ -184,8 +184,8 @@ export async function findBridge({ browser = 'edge', profile: want, launch = tru
   return { bridge: hit, profile, marker };
 }
 
-export async function openScope(bridge, { name, allTabs = false, url, adoptUrl }) {
-  return control(bridge, '/edge-pilot/scope', { name: slug(name), all: allTabs, url, adoptUrl });
+export async function openScope(bridge, { name, allTabs = false, url, adoptUrl, state }) {
+  return control(bridge, '/edge-pilot/scope', { name: slug(name), all: allTabs, url, adoptUrl, state });
 }
 
 export async function closeScope(bridge, name) {
