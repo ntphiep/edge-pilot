@@ -101,7 +101,7 @@ export async function reloadBridges({ waitMs = 20000 } = {}) {
   for (const b of before) {
     try { await control(b, '/edge-pilot/reload', {}); results.push({ account: b.email, pid: b.pid, sent: true }); } catch (e) {
       results.push({ account: b.email, pid: b.pid, sent: false, error: e.message,
-        next: `extension ${b.extVersion} cannot reload itself: click Reload on edge-pilot bridge in the extensions page, or restart the browser` });
+        next: 'the running extension script predates bridge reload: click Reload on "edge-pilot bridge" in the extensions page once (a browser restart may keep the old script)' });
     }
   }
   const waiting = new Set(results.filter((r) => r.sent).map((r) => r.pid));

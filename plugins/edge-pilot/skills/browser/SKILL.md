@@ -11,6 +11,8 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 
 | Task | Method |
 |---|---|
+| Public page, no login | `WebFetch` first (free). If the site blocks crawlers or needs JavaScript: `firecrawl scrape URL --only-main-content -o page.md` (about 2 s and 1 credit per page; `firecrawl --status` shows credits). Many pages: `firecrawl map` / `firecrawl crawl`; finding pages: `firecrawl search`. Never pass the user's cookies or tokens to firecrawl |
+| No login, but a CAPTCHA or bot wall stops headless Edge, or a cloud browser is wanted | browser-use MCP: `browser_login`, then `start_remote_daemon()` in `browser_exec`. Its local mode launches its own Chromium, which may open a window: skip it while the user wants headless only |
 | Data from a signed-in web app (mail, chats, tickets, files, reports) | Capture the app's token once (`edgectl token`), then call its API (`edgectl fetch`). Fast, no UI side effects. Recipes per system: `references/recipes/` |
 | Unknown app: which API does it call? | `edgectl net --url <page> --bodies <dir>` records every XHR/fetch with status and JSON bodies |
 | Click, type, read what is on screen | `edgectl ab snapshot -i`, then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |

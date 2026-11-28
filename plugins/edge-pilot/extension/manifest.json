@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "edge-pilot bridge",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Lets edgectl (edge-pilot plugin for Claude Code) drive this browser profile with its real logins, through chrome.debugger and a native messaging host.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1xyubpAFUKRXocif89NxB1URfwdJC3V877ofrA5L71ACnTZl+NxVttAdQRMxHJcfnHRaNMmnphN+U7POfxqDMlaHlxs/v1wP2Hd+JWK4OL1qpMe8YqLiFtKn9Sm4X5efO3m58bUQcWh1NEqCR9Yx58NIm0px8yXzYah39nn+cg2rK9VaJIAA7K3gtn9WmXuFkOEUGVZvIo5eDo86ilT4oLSRotuR/cpfEGU3WCgXo+E8hRcBmGADxtBIiQ7Zpm1vuTNnvMCLb/f/SBrg9Z82b55JWIbjD0DzBuFC0xdN/nu85zq+Q0H3tJXmE6GN2wDu7+0GWFxrXtQZVfEtLtUPNQIDAQAB",
   "background": { "service_worker": "background.js" },

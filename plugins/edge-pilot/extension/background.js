@@ -13,7 +13,7 @@ async function profileInfo() {
   if (!profileId) { profileId = crypto.randomUUID(); await chrome.storage.local.set({ profileId }); }
   let email = '';
   try { email = (await chrome.identity.getProfileUserInfo({ accountStatus: 'ANY' })).email || ''; } catch { /* not signed in */ }
-  return { profileId, email, ua: navigator.userAgent, extVersion: chrome.runtime.getManifest().version, extId: chrome.runtime.id };
+  return { profileId, email, ua: navigator.userAgent, extVersion: CODE_VERSION, extId: chrome.runtime.id };
 }
 
 // Page targets with the window each tab lives in.
@@ -50,6 +50,10 @@ function cdpCookie(c) {
   if (SAMESITE[c.sameSite]) o.sameSite = SAMESITE[c.sameSite];
   return o;
 }
+
+// Version of this script. The manifest version alone can mislead: after an update Edge may keep running the old
+// service worker script while getManifest() already reports the new version.
+const CODE_VERSION = '0.5.2';
 
 const ops = {
   hello: () => profileInfo(),
