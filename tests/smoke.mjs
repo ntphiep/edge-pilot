@@ -124,6 +124,19 @@ async function suite(mode) {
     }
     const sd = json(await run(['send', 'Runtime.evaluate', '{"expression":"1+2","returnByValue":true}', '-s', S]));
     ck('send a raw DevTools command', sd.result?.value === 3, JSON.stringify(sd));
+    const dg = await run(['eval', 'confirm("sure?")', '-s', S], { allowFail: true });
+    const after = (await run(['eval', '1+1', '-s', S])).stdout.trim();
+    ck('a dialog opened by eval is dismissed and reported', /"DIALOG"/.test(dg.stderr) && /sure\?/.test(dg.stderr) && after === '2', dg.stderr + after);
+    ck('eval --dialog accept returns the value', (await run(['eval', 'confirm("ok?")', '--dialog', 'accept', '-s', S])).stdout.trim() === 'true');
+    const t0 = Date.now(); const hn = json(await run(['open', `${BASE}/#part`, '-s', S]));
+    ck('same-document navigation returns at once', hn.url.endsWith('#part') && Date.now() - t0 < 10000, `${Date.now() - t0} ms`);
+    if (mode === 'fresh') { // DevTools cannot answer a dialog that opened between commands: dismiss replaces the tab
+      await run(['eval', 'setTimeout(() => alert("later"), 50); 1', '-s', S]);
+      await new Promise((r) => setTimeout(r, 500));
+      const bl = await run(['eval', '1', '-s', S], { allowFail: true });
+      const dd = json(await run(['dialog', 'dismiss', '-s', S]));
+      ck('a dialog left open is detected and its tab replaced', /"DIALOG"/.test(bl.stderr) && dd.replacedTab && (await run(['eval', '1+1', '-s', S])).stdout.trim() === '2', bl.stderr + JSON.stringify(dd));
+    }
     const dn = await run(['fetch', `${BASE}/api/denied`, '-s', S], { allowFail: true });
     ck('fetch 401 explains the expired login', /note: HTTP 401/.test(dn.stderr), dn.stderr);
     if (mode === 'fresh') {

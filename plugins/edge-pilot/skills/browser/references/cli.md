@@ -11,8 +11,8 @@ All commands print JSON on stdout (except `fetch`, which prints the response bod
 | `alias [NAME PROFILE] [--remove NAME]` | Short name for a profile, stored in `~/.edge-pilot/aliases.json` and accepted by every `--profile` and `--for`, so commands carry no email. Without arguments: list the aliases |
 | `start [NAME] [options]` | Launch a session (see below). Re-running with the name of a live session returns it (`"reused": true`) |
 | `ls` | Sessions with `alive`, mode, profile, CDP URL |
-| `stop [NAME] \| --all` | Close the browser gracefully (flushes cookies of persistent profiles), kill leftovers, delete clone folders |
-| `gc` | Remove records of dead sessions and clone folders older than 1 hour that no live session owns |
+| `stop [NAME] \| --all` | Clones and fresh sessions: kill the browser and delete the folder (under 1 s). Persistent profiles: close the browser gracefully (flushes their cookies), then kill leftovers |
+| `gc` | Remove records of dead sessions, clone folders older than 1 hour that no live session owns, and files of agent-browser daemons that are gone |
 | `cdp [NAME]` | CDP HTTP URL, port, WebSocket URL, and the connect line for Playwright and agent-browser |
 | `login NAME [--for PROFILE] [--url URL]` | Open a headed window on the persistent profile NAME so the user can log in. `--for` links it to a real profile, so `start --profile PROFILE` picks it (Windows) |
 | `import NAME --profile PROFILE [--full]` | Copy a real profile into persistent profile NAME (the browser must be closed; on Windows cookies do not carry over) |
@@ -41,6 +41,8 @@ All commands print JSON on stdout (except `fetch`, which prints the response bod
 | `--ua STRING\|keep` | User agent. Headless default: the desktop UA of the installed version |
 | `--window-size W,H` | Window size |
 
+A clone or fresh session unused for 60 minutes is stopped by the next edgectl call (its folder holds a copy of the profile's cookies); `EDGE_PILOT_IDLE_MINUTES` changes the limit, `0` turns it off. Persistent, real-mode and headed sessions are never stopped this way.
+
 Environment: `EDGE_PILOT_HOME` (default `~/.edge-pilot`), `EDGE_PILOT_BROWSER_EXE`, `EDGE_PILOT_USER_DATA`. On Linux, in a shell from ssh or cron, `start` points `DBUS_SESSION_BUS_ADDRESS` at `$XDG_RUNTIME_DIR/bus` (default `/run/user/<uid>/bus`) and takes `XDG_CURRENT_DESKTOP`, `KDE_SESSION_VERSION` and the other desktop variables from `systemctl --user show-environment`: without them the browser cannot pick the desktop keyring and cloned cookies stay encrypted. Without a desktop login, pass `--arg --password-store=kwallet5` (KDE) or `gnome-libsecret` (GNOME), or use a persistent profile. When the browser does not start and `doctor` shows `apparmorRestrictsUserns: true`, add `--arg --no-sandbox`.
 
 ## Tabs and pages
@@ -52,7 +54,8 @@ Commands act on the session's current tab: the last tab edgectl or `ab` used. `-
 | `tabs` | `[{i, id, current, title, url}]` |
 | `open URL [--new] [--wait load\|domcontentloaded\|none\|MS]` | Navigate; prints final url and title. A failed page load is retried once when the host answers a TLS handshake from this machine, otherwise the error is `NETWORK` |
 | `close-tab [--tab T]` | Close a tab |
-| `eval JS\|@file.js\|- [--url URL] [--timeout S] [--frame URL_RE]` | Evaluate in the page (promises awaited), print the JSON value. `--frame` evaluates in the iframe whose URL matches (Excel and Word Online keep their UI in one), cross-origin iframes included, in every mode |
+| `eval JS\|@file.js\|- [--url URL] [--timeout S] [--frame URL_RE] [--dialog accept\|dismiss]` | Evaluate in the page (promises awaited), print the JSON value. `--frame` evaluates in the iframe whose URL matches (Excel and Word Online keep their UI in one), cross-origin iframes included, in every mode. An alert, confirm, prompt or beforeunload dialog the code opens is dismissed and the call fails with code `DIALOG` and the dialog text; `--dialog accept` accepts it and returns the value |
+| `dialog accept\|dismiss [--text T]` | Answer the dialog that blocks the tab (`--text` fills a prompt). A dialog that opened between edgectl commands cannot be answered through DevTools: `dismiss` then replaces the tab with a new one on the same URL. Any command on a blocked tab fails after 3 s with code `DIALOG` |
 | `wait JS\|@file.js\|- [--stable N] [--every MS] [--timeout S]` | Poll until the expression is truthy `N` times in a row (default 1, every 500 ms, 60 s). Errors while the document is replaced (sign-in redirects, navigation) count as not ready. Ends with `WAIT_TIMEOUT`, or `LOGIN_NEEDED` when the tab sits on a sign-in page |
 | `send METHOD [JSON\|@file.json] [--root]` | Raw DevTools command on the tab, or on the browser with `--root` (for example `Browser.grantPermissions` for the clipboard). Overrides tied to the DevTools session (`Emulation.*`, `Network.emulateNetworkConditions`) end when the command exits: use a script on `edgectl cdp` for those |
 | `shot FILE [--url U] [--full] [--selector CSS] [--width W --height H]` | PNG or JPEG (by extension). `--selector` waits until the element stops moving, captures it, measures it again and retakes the shot when it moved (3 tries, `retakes` in the output); the page scroll is restored |
@@ -87,10 +90,14 @@ How `fetch` reaches the server: inside a tab whose origin matches the URL (openi
 
 ```bash
 edgectl ab snapshot -i            # accessibility tree with @eN refs
+edgectl ab snapshot -i -c -d 6 --selector "#main"   # fewer tokens: compact, depth 6, one region
+edgectl ab diff snapshot          # only what changed since the last snapshot
 edgectl ab click @e3
 edgectl ab fill @e5 "text"
 edgectl ab wait --load networkidle
 edgectl ab get text @e7
 ```
+
+Write agent-browser's selector scope as `--selector`: edgectl reads `-s` as its own session option. `edgectl ab upload <sel> <file>` sets a file input; `edgectl ab batch "click @e1" "fill @e2 x"` runs several commands in one call.
 
 agent-browser must be installed (`npm i -g agent-browser`); `edgectl doctor` shows its version.

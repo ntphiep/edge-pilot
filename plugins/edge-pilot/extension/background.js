@@ -53,7 +53,7 @@ function cdpCookie(c) {
 
 // Version of this script. The manifest version alone can mislead: after an update Edge may keep running the old
 // service worker script while getManifest() already reports the new version.
-const CODE_VERSION = '0.5.3';
+const CODE_VERSION = '0.6.0';
 
 const ops = {
   hello: () => profileInfo(),
@@ -105,9 +105,10 @@ const ops = {
     await chrome.tabs.remove(await tabIdOf(targetId));
     return {};
   },
-  async activate({ targetId }) {
+  // focus: also bring the window to the front; only --headed sessions ask for that.
+  async activate({ targetId, focus = true }) {
     const tab = await chrome.tabs.update(await tabIdOf(targetId), { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true });
+    if (focus) await chrome.windows.update(tab.windowId, { focused: true });
     return {};
   },
   async cookies({ domain, url }) {

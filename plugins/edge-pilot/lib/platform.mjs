@@ -55,6 +55,11 @@ export function browserVersion(exe) {
   if (!exe) return null;
   try {
     if (IS_WIN) {
+      // Edge and Chrome keep each installed version in a folder named after it next to the exe; reading it is
+      // instant, while asking PowerShell costs about 0.4 s.
+      const v = fs.readdirSync(path.dirname(exe)).filter((d) => /^\d+\.\d+\.\d+\.\d+$/.test(d))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop();
+      if (v) return v;
       const out = execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${exe}').VersionInfo.ProductVersion`], { encoding: 'utf8' });
       return out.trim();
     }

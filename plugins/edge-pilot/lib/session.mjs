@@ -284,7 +284,7 @@ export async function start(name, o = {}) {
   const pid = launch(b.exe, args, { headed: o.headed });
 
   let port = null;
-  for (let i = 0; i < 120 && !port; i++) { await sleep(250); port = readPort(userDataDir); }
+  for (let i = 0; i < 300 && !port; i++) { await sleep(100); port = readPort(userDataDir); }
   if (!port) {
     killTree(pid, userDataDir);
     if (mode !== 'persist') await rmRetry(userDataDir);
@@ -297,7 +297,7 @@ export async function start(name, o = {}) {
     userDataDir, ephemeral: mode === 'clone' || mode === 'fresh', pid, port,
     cdp: `http://127.0.0.1:${port}`, startedAt: new Date().toISOString(), warnings,
   };
-  for (let i = 0; i < 40 && !(await alive(s)); i++) await sleep(250);
+  for (let i = 0; i < 100 && !(await alive(s)); i++) await sleep(100);
   if (cookieSource) {
     try { s.cookiesCopied = await copyCookies(cookieSource, name, s.cdp); }
     catch (e) { await stop(s); throw new PilotError('COOKIE_SYNC_FAILED', `copying cookies through the edge-pilot bridge failed: ${e.message}`); }
@@ -448,30 +448,65 @@ export function killTree(pid, userDataDir) {
 // so retry until it stays gone.
 async function rmRetry(dir) {
   for (let i = 0; i < 30; i++) {
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch { /* busy, retry */ }
-    await sleep(i < 2 ? 700 : 400);
-    if (!fs.existsSync(dir)) return true;
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* busy, retry */ }
+    if (!fs.existsSync(dir)) {
+      await sleep(150); // an exiting process can recreate a file right after the delete
+      if (!fs.existsSync(dir)) return true;
+    }
+    await sleep(i < 8 ? 100 : 400);
   }
   return false;
 }
 
 function cleanupRecord(s) {
-  for (const f of [sessFile(s.name), tokensFile(s.name), guardLog(s.name)]) fs.rmSync(f, { force: true });
+  for (const f of [sessFile(s.name), tokensFile(s.name), guardLog(s.name), usedFile(s.name)]) fs.rmSync(f, { force: true });
+}
+
+// Last use of a session: the mtime of an empty marker file, touched by every command on it.
+const usedFile = (name) => path.join(SESS_DIR(), `${slug(name)}.used`);
+export function touch(s) { try { fs.writeFileSync(usedFile(s.name), ''); } catch { /* no sessions folder */ } }
+
+// Stop headless clone and fresh sessions unused for `minutes`: their folder holds a copy of the profile's cookies.
+// Persistent, real-mode and headed sessions are left alone, and so is the session the current command names.
+export async function stopIdle(minutes, keep) {
+  const stopped = [];
+  for (const s of listSessions()) {
+    if (!s.ephemeral || s.headed || s.mode === 'real' || s.name === keep) continue;
+    const used = fs.statSync(usedFile(s.name), { throwIfNoEntry: false })?.mtimeMs || 0;
+    if (Date.now() - Math.max(used, Date.parse(s.startedAt) || 0) < minutes * 60_000) continue;
+    await stop(s);
+    stopped.push(s);
+  }
+  return stopped;
 }
 
 export async function stop(s) {
-  for (const g of guardPids(s.name)) { try { process.kill(g); } catch { /* gone */ } }
-  if (await alive(s)) {
+  // Listing processes costs about 0.7 s on Windows, so it only runs when there is something to find: a guard
+  // (read-only sessions), a browser that did not exit after Browser.close, or a profile that is not a clone.
+  if (s.readonly) for (const g of guardPids(s.name)) { try { process.kill(g); } catch { /* gone */ } }
+  const live = await alive(s);
+  if (live && s.ephemeral && pidAlive(s.pid)) {
+    // A clone is deleted anyway, so nothing needs flushing; Edge takes about 6.5 s to exit after Browser.close.
+    // The live CDP endpoint on the recorded port shows the recorded pid is still this browser.
+    try {
+      if (IS_WIN) execFileSync('taskkill', ['/PID', String(s.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else { try { process.kill(-s.pid, 'SIGKILL'); } catch { process.kill(s.pid, 'SIGKILL'); } }
+    } catch { /* already gone */ }
+  } else if (live) {
     try { // graceful close flushes cookies of persistent profiles to disk
       const c = await CDP.connect(s.cdp);
       await c.send('Browser.close').catch(() => {});
       c.close();
     } catch { /* fall through to kill */ }
   }
-  for (let i = 0; i < 25 && (pidAlive(s.pid) || (await alive(s))); i++) await sleep(200);
-  killTree(s.pid, s.userDataDir);
+  for (let i = 0; i < 50 && (pidAlive(s.pid) || (!s.pid && (await alive(s)))); i++) await sleep(100);
+  // A clone folder that deletes cleanly proves no process still uses it; other profiles are always checked.
+  if (!s.ephemeral || pidAlive(s.pid)) killTree(s.pid, s.userDataDir);
   let removed = null;
-  if (s.ephemeral && path.basename(s.userDataDir).startsWith(CLONE_PREFIX)) removed = await rmRetry(s.userDataDir);
+  if (s.ephemeral && path.basename(s.userDataDir).startsWith(CLONE_PREFIX)) {
+    removed = await rmRetry(s.userDataDir);
+    if (!removed) { killTree(s.pid, s.userDataDir); removed = await rmRetry(s.userDataDir); }
+  }
   cleanupRecord(s);
   return { name: s.name, stopped: true, removedClone: removed };
 }

@@ -12,7 +12,7 @@ import fsp from 'node:fs/promises';
 import { acceptUpgrade, localRequestAllowed } from './wsserver.mjs';
 import { pilotHome } from './platform.mjs';
 
-const HOST_VERSION = '0.5.3';
+const HOST_VERSION = '0.6.0';
 const MAX_TO_EXT = 1024 * 1024 - 1024; // Chromium limit for one message from the host is 1 MB
 const BRIDGES = path.join(pilotHome(), 'bridges');
 const PAGE = '\u0000page'; // session key of a page-level WebSocket client (messages without sessionId)
@@ -408,7 +408,7 @@ async function browserCommand(client, method, params) {
       return { success: true };
     case 'Target.activateTarget':
       find(params.targetId);
-      await ext('activate', { targetId: params.targetId });
+      await activate(scope, params.targetId);
       return {};
     case 'Target.getBrowserContexts':
       return { browserContextIds: [] };
@@ -510,7 +510,7 @@ function scopeServer(scope) {
       if (m) {
         const t = targets.get(m[2]);
         if (!inScope(scope, t)) return json(res, 404, `No such target id: ${m[2]}`);
-        await ext(m[1] === 'close' ? 'closeTab' : 'activate', { targetId: t.targetId });
+        if (m[1] === 'close') await ext('closeTab', { targetId: t.targetId }); else await activate(scope, t.targetId);
         return json(res, 200, m[1] === 'close' ? 'Target is closing' : 'Target activated');
       }
       json(res, 404, 'not found');
@@ -537,11 +537,20 @@ function scopeServer(scope) {
 
 // adoptUrl: the tab edgectl opened when it had to start the profile; its window becomes the session window when
 // it holds nothing else, otherwise the tab is closed and a new window is used.
+// Activating a tab must not disturb the user unless the session is --headed: a quiet session window (minimized)
+// switches its own tab without focusing, and in an all-tabs scope the user's visible tab is left alone.
+async function activate(scope, targetId) {
+  if (!scope.quiet) return ext('activate', { targetId });
+  if (!scope.all) return ext('activate', { targetId, focus: false });
+  return {};
+}
+
 async function openScope({ name, all = false, url, focused = false, adoptUrl, state }) {
   const old = scopes.get(name);
   if (old) return describe(old, true);
   const scope = { name, all: !!all, windowId: null, clients: new Set(), known: new Map(), browserId: crypto.randomUUID(), port: 0, server: null,
-    token: crypto.randomBytes(24).toString('hex'), hostClient: { host: true }, downloadWatch: false, readonly: null };
+    token: crypto.randomBytes(24).toString('hex'), hostClient: { host: true }, downloadWatch: false, readonly: null,
+    quiet: state === 'minimized' };
   let adopted = null;
   if (adoptUrl) {
     await refreshTargets();

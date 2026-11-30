@@ -5,17 +5,17 @@ import os from 'node:os';
 import tls from 'node:tls';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CDP, Page, sleep } from './cdp.mjs';
+import { CDP, Page, sleep, withTimeout } from './cdp.mjs';
 import { browserInfo, browserVersion, listProfiles, pilotHome, slug, IS_WIN, loadAliases, aliasesFile } from './platform.mjs';
 import {
   start, stop, gc, pickSession, listSessions, alive, writeSession, readSession, tokensFile, guardLog,
-  importProfile, listPersistent, linkPersistent, writeAtomic, PilotError, linuxSessionBus,
+  importProfile, listPersistent, linkPersistent, writeAtomic, PilotError, linuxSessionBus, touch, stopIdle,
 } from './session.mjs';
 import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 import { installBridge, uninstallBridge, listBridges, reloadBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.5.3';
+const VERSION = '0.6.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'kept', 'open', 'root']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
@@ -59,6 +59,7 @@ function jwtInfo(v) {
 
 async function withSession(opt, fn) {
   const s = await pickSession(opt.session);
+  touch(s);
   const c = await CDP.connect(s.cdp);
   try { return await fn(s, c); } finally { c.close(); }
 }
@@ -88,7 +89,8 @@ async function getPage(c, s, opt) {
     t = (/^\d{1,3}$/.test(k) ? pages[Number(k)] : null) || pages.find((p) => p.targetId.startsWith(k.toUpperCase())) || pages.find((p) => p.url.includes(k));
     if (!t) throw new PilotError('NO_TAB', `no tab matches "${k}"; run: edgectl tabs`);
   }
-  t ||= pages.find((p) => p.targetId === s.tab) || pages[0];
+  // Without a remembered tab, skip browser pages such as edge://sync-confirmation-dialog/ that headless Edge can open.
+  t ||= pages.find((p) => p.targetId === s.tab) || pages.find((p) => !/^(edge|chrome):/.test(p.url)) || pages[0];
   if (!t) return getPage(c, s, { new: true });
   if (s.tab !== t.targetId) { s.tab = t.targetId; writeSession(s); }
   return c.attach(t.targetId);
@@ -167,8 +169,9 @@ async function evalTarget(c, p, frameRe) {
   const re = new RegExp(frameRe);
   const children = [];
   const offAttach = c.on((m, e, sid) => { if (m === 'Target.attachedToTarget' && sid === p.sessionId) children.push(e); });
+  // Chromium sends attachedToTarget for existing children before it answers setAutoAttach.
   await p.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
-  await sleep(300); offAttach();
+  offAttach();
   const oopif = children.find((e) => e.targetInfo.type === 'iframe' && re.test(e.targetInfo.url));
   if (oopif) {
     await c.send('Runtime.runIfWaitingForDebugger', {}, oopif.sessionId).catch(() => {});
@@ -185,7 +188,7 @@ async function evalTarget(c, p, frameRe) {
   }
   const ctxs = [];
   const off = p.on((m, e) => { if (m === 'Runtime.executionContextCreated') ctxs.push(e.context); });
-  await p.send('Runtime.enable'); await sleep(200); off();
+  await p.send('Runtime.enable'); off(); // existing contexts are reported before the reply
   const ctx = ctxs.find((x) => x.auxData?.frameId === f.id && x.auxData?.isDefault);
   if (!ctx) throw new PilotError('NO_FRAME', `frame ${f.url} has no script context yet; retry once it has loaded`);
   return { page: p, contextId: ctx.id };
@@ -214,8 +217,9 @@ Sessions
 
 Page work (-s NAME picks the session; default: the only running one)
   tabs | open URL [--new] [--wait load|domcontentloaded|none|MS] | close-tab [--tab T]
-  eval JS|@file.js [--tab T] [--frame URL_RE]
+  eval JS|@file.js [--tab T] [--frame URL_RE] [--dialog accept|dismiss]
                                       run JS in the page (or one of its iframes), print the JSON value
+  dialog accept|dismiss [--text T]    answer the alert/confirm/prompt that blocks the tab
   wait JS|@file.js [--stable N] [--every MS] [--timeout S]
                                       poll until JS is truthy N times in a row, across navigations
   send METHOD [JSON|@file] [--root]   raw DevTools command on the tab (--root: on the browser)
@@ -380,14 +384,18 @@ cmds.stop = async (pos, opt) => {
   const targets = opt.all ? listSessions() : [await pickSession(pos[0] || opt.session).catch(() => readSession(pos[0] || opt.session))];
   const res = [];
   for (const s of targets.filter(Boolean)) {
-    agentBrowser(['--session', abSession(s), 'close'], process.env, false); // stop its daemon, if any
+    abClose(abSession(s));
     res.push(await stop(s));
   }
   if (!res.length) throw new PilotError('NO_SESSION', 'nothing to stop');
   out(res);
 };
 
-cmds.gc = async () => out(await gc());
+cmds.gc = async () => {
+  const r = await gc();
+  r.agentBrowserFiles = abSweep();
+  out(r);
+};
 
 cmds.cdp = async (pos, opt) => {
   const s = await pickSession(pos[0] || opt.session);
@@ -425,13 +433,31 @@ cmds.wait = (pos, opt) => withSession(opt, async (s, c) => {
   let calm = 0; let last; let lastErr = null;
   while (Date.now() < end) {
     try { last = await p.evaluate(expr, { timeoutMs: 15000 }); lastErr = null; calm = last ? calm + 1 : 0; }
-    catch (e) { lastErr = e.message; calm = 0; } // the document is being replaced, or the element is not there yet
+    catch (e) { if (e.code === 'DIALOG') throw e; lastErr = e.message; calm = 0; } // the document is being replaced, or the element is not there yet
     if (calm >= stable) { out({ ready: true, value: last, url: await p.url().catch(() => null), ms: Date.now() - t0 }); return; }
     await sleep(every);
   }
   const url = await p.url().catch(() => null);
   if (url && LOGIN_RE.test(url)) throw new PilotError('LOGIN_NEEDED', `the page is on a sign-in page (${url}); the profile has to log in again`);
   throw new PilotError('WAIT_TIMEOUT', `not ready after ${opt.timeout || 60} s; last value ${JSON.stringify(last)}${lastErr ? `, last error ${lastErr}` : ''}; page ${url}`);
+});
+
+// Answer the alert, confirm, prompt or beforeunload dialog that blocks the tab. DevTools can only answer a dialog
+// that opened while a client had the Page domain enabled; one that opened between edgectl commands blocks the tab
+// for good, so dismiss then replaces the tab with a new one on the same URL.
+cmds.dialog = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!['accept', 'dismiss'].includes(pos[0])) throw new PilotError('USAGE', 'usage: edgectl dialog accept|dismiss [--text T] [--tab T]');
+  const p = await getPage(c, s, opt);
+  const params = { accept: pos[0] === 'accept', ...(opt.text !== undefined ? { promptText: String(opt.text) } : {}) };
+  if (await p.send('Page.handleJavaScriptDialog', params).then(() => true, () => false)) return out({ dialog: pos[0] });
+  const blocked = await withTimeout(p.send('Runtime.evaluate', { expression: '1' }), 1500, 'probe').then(() => false, () => true);
+  if (!blocked) throw new PilotError('NO_DIALOG', 'no dialog is open on this tab');
+  if (pos[0] === 'accept') throw new PilotError('DIALOG', 'this dialog opened between edgectl commands, so DevTools cannot answer it; edgectl dialog dismiss replaces the tab');
+  const url = (await c.pages()).find((x) => x.targetId === p.targetId)?.url || 'about:blank';
+  await c.send('Target.closeTarget', { targetId: p.targetId });
+  const { targetId } = await c.send('Target.createTarget', { url });
+  s.tab = targetId; writeSession(s);
+  out({ dialog: 'dismiss', replacedTab: true, tab: targetId.slice(0, 8), url });
 });
 
 // A raw DevTools command on the tab, or on the browser with --root. Overrides tied to the DevTools session
@@ -452,7 +478,7 @@ cmds.eval = (pos, opt) => withSession(opt, async (s, c) => {
   const p = await getPage(c, s, opt);
   if (opt.url) await p.goto(opt.url, { wait: opt.wait || 'load' });
   const t = await evalTarget(c, p, opt.frame);
-  const v = await t.page.evaluate(readArg(pos[0]), { timeoutMs: (Number(opt.timeout) || 120) * 1000, contextId: t.contextId });
+  const v = await t.page.evaluate(readArg(pos[0]), { timeoutMs: (Number(opt.timeout) || 120) * 1000, contextId: t.contextId, dialog: opt.dialog });
   out(v === undefined ? 'undefined' : v);
 });
 
@@ -811,6 +837,28 @@ function agentBrowser(args, env, print) {
 // One agent-browser daemon per browser launch, so a restarted session never reuses a daemon bound to an old port.
 export function abSession(s) { return `ep-${s.name}-${s.port}`; }
 
+// agent-browser keeps <session>.pid/.port/.config/... in ~/.agent-browser on Windows. Starting it only to close a
+// daemon that never ran costs about 0.5 s and leaves a .config file behind, so close only a daemon with a pid file.
+// Elsewhere the daemon files may live in another folder, so the close always runs there.
+const AB_DIR = path.join(os.homedir(), '.agent-browser');
+function abFiles(prefix) {
+  try { return fs.readdirSync(AB_DIR).filter((f) => f.startsWith(prefix)); } catch { return []; }
+}
+function abClose(name) {
+  const files = abFiles(`${name}.`);
+  if (!IS_WIN || files.includes(`${name}.pid`)) agentBrowser(['--session', name, 'close'], process.env, false);
+  for (const f of abFiles(`${name}.`)) fs.rmSync(path.join(AB_DIR, f), { force: true });
+}
+// Files of edgectl's agent-browser sessions (ep-*) whose daemon is gone.
+function abSweep() {
+  const files = abFiles('ep-');
+  const live = new Set(files.filter((f) => f.endsWith('.pid')).map((f) => f.slice(0, -4))
+    .filter((n) => { try { process.kill(Number(fs.readFileSync(path.join(AB_DIR, `${n}.pid`), 'utf8')), 0); return true; } catch { return false; } }));
+  const gone = files.filter((f) => !live.has(f.slice(0, f.lastIndexOf('.'))));
+  for (const f of gone) fs.rmSync(path.join(AB_DIR, f), { force: true });
+  return gone.length;
+}
+
 function abTabs(port, env) {
   const r = agentBrowser(['--cdp', String(port), '--json', 'tab', 'list'], env, false);
   try { return JSON.parse(r.stdout).data.tabs; } catch { return null; }
@@ -820,6 +868,7 @@ function abTabs(port, env) {
 // after it, edgectl's current tab follows the tab agent-browser left active. Both lists share the CDP target order.
 cmds.ab = async (pos, opt, raw) => {
   const s = await pickSession(opt.session);
+  touch(s);
   const rest = raw.filter((a, i) => !(a === '-s' || a === '--session' || raw[i - 1] === '-s' || raw[i - 1] === '--session'));
   const env = { ...process.env, AGENT_BROWSER_SESSION: process.env.AGENT_BROWSER_SESSION || abSession(s) };
   const c = await CDP.connect(s.cdp);
@@ -865,6 +914,14 @@ export async function main(argv) {
   const fn = cmds[cmd];
   if (!fn || opt.help) return cmds.help();
   try {
+    // Idle clones are stopped by the next edgectl call (EDGE_PILOT_IDLE_MINUTES, default 60, 0 turns it off).
+    const idle = Number(process.env.EDGE_PILOT_IDLE_MINUTES ?? 60);
+    if (idle > 0 && !cmd.startsWith('_')) {
+      for (const s of await stopIdle(idle, opt.session || (['stop', 'start'].includes(cmd) ? pos[0] : undefined))) {
+        abClose(abSession(s));
+        info(`stopped session "${s.name}": unused for ${idle} minutes`);
+      }
+    }
     await fn(pos, opt, rest);
   } catch (e) {
     process.stderr.write(JSON.stringify({ error: e.message, code: e.code || 'ERROR' }, null, 2) + '\n');

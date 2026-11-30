@@ -15,7 +15,7 @@ description: Drive Microsoft Edge (or Chrome) with the user's real logins throug
 | No login, but a CAPTCHA or bot wall stops headless Edge, or a cloud browser is wanted | browser-use MCP: `browser_login`, then `start_remote_daemon()` in `browser_exec`. Its local mode launches its own Chromium, which may open a window: skip it while the user wants headless only |
 | Data from a signed-in web app (mail, chats, tickets, files, reports) | Capture the app's token once (`edgectl token`), then call its API (`edgectl fetch`). Fast, no UI side effects. Recipes per system: `references/recipes/` |
 | Unknown app: which API does it call? | `edgectl net --url <page> --bodies <dir>` records every XHR/fetch with status and JSON bodies |
-| Click, type, read what is on screen | `edgectl ab snapshot -i`, then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |
+| Click, type, read what is on screen | `edgectl ab snapshot -i -c` (add `--selector "#main"` or `-d N` on large pages, `ab diff snapshot` after an action), then `edgectl ab click @e3`, `edgectl ab fill @e5 "text"` (agent-browser on the same session) |
 | Long or repeated flow | A script that connects to `edgectl cdp` (Playwright `connect_over_cdp`) - see `references/sessions.md` |
 | Visual proof | `edgectl shot file.png --full`, `edgectl shot file.png --selector "#main"`, `edgectl pdf file.pdf` |
 | Needs the user's own logins now (Windows above all), or a tab the user already has open | `edgectl start s1 --mode real --profile <account>` (a minimized window of the user's browser; `--headed` shows it), add `--all-tabs` for the user's existing tabs |
@@ -42,7 +42,7 @@ edgectl stop work                                 # always stop: clones hold coo
 2. For systems that must stay untouched, start with `--readonly`: a guard fails every non-GET request from any client of that browser (edgectl, agent-browser, Playwright, the page itself); in real mode the browser enforces it for the session window. Allow specific read-only POSTs with `--allow <regex>` (for example Jira `search/jql`).
 3. A write (send, post, comment, upload, delete) only after the user approved that exact content. After a write, read it back and report what the read-back shows.
 4. Tokens and cookies stay on the machine. `edgectl tokens` masks values; use `--print` only to pipe a value into a local script, never into chat output or an external service.
-5. `edgectl stop` every session you started, then `edgectl ls` to confirm. `edgectl gc` removes leftovers of crashed runs.
+5. `edgectl stop` every session you started, then `edgectl ls` to confirm. `edgectl gc` removes leftovers of crashed runs. A forgotten clone is stopped by the next edgectl call after 60 idle minutes.
 6. Real mode acts in the user's own browser: work in the session window, never close or navigate tabs you did not open, and use `--all-tabs` only when the task is about a tab the user already has open.
 
 ## Tips
@@ -53,6 +53,7 @@ edgectl stop work                                 # always stop: clones hold coo
 - Linux over ssh or cron: `start` takes the desktop session bus and desktop variables itself, so clones decrypt their cookies; `edgectl doctor` reports a missing bus or an AppArmor user-namespace restriction (then `--arg --no-sandbox`).
 - `fetch` notes 401/403 as an expired token or login and refuses with `LOGIN_NEEDED` when the app's tab sits on a sign-in page: start a new session (Windows copies the running Edge's cookies at start) instead of retrying.
 - Wait for app state with `edgectl wait 'JS condition' --stable 2`, not fixed sleeps; it survives sign-in redirects.
+- Code `DIALOG` means an alert, confirm or prompt blocks the page: `edgectl dialog dismiss` (or `accept`) clears it; `eval --dialog accept` accepts a confirm the code itself opens.
 - Infinite-scroll feeds often stop loading in automation; record the feed's own query with `net --bodies` and replay it with the next cursor (`references/recipes/facebook.md`).
 - `edgectl ab ...` keeps agent-browser and edgectl on the same tab in both directions.
 - `edgectl open URL --new` gives each sub-task its own tab; `edgectl tabs` lists them.

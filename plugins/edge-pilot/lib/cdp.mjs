@@ -64,8 +64,10 @@ export class CDP {
   }
 
   // Resolve with the params of the first event `method` (optionally on sessionId) that satisfies pred.
+  // The promise has cancel(): stop waiting without settling (its timer no longer keeps the process alive).
   waitFor(method, { sessionId, pred = () => true, timeoutMs = 30000 } = {}) {
-    return new Promise((resolve, reject) => {
+    let cancel;
+    const promise = new Promise((resolve, reject) => {
       const t = setTimeout(() => { off(); reject(new Error(`timeout waiting for ${method}`)); }, timeoutMs);
       const onClose = () => { clearTimeout(t); off(); reject(new Error(`CDP connection closed while waiting for ${method}`)); };
       this.ws.addEventListener('close', onClose, { once: true });
@@ -75,7 +77,10 @@ export class CDP {
         }
       });
       const off = () => { off0(); this.ws.removeEventListener('close', onClose); };
+      cancel = () => { clearTimeout(t); off(); };
     });
+    promise.cancel = cancel;
+    return promise;
   }
 
   close() {
@@ -119,22 +124,49 @@ export class Page {
   }
 
   // wait: 'load' | 'domcontentloaded' | 'none' | <milliseconds>
+  // Page.enable does not answer while a dialog that opened before this connection is open (measured), and DevTools
+  // cannot answer such a dialog either: only `edgectl dialog dismiss`, which reopens the tab, clears it.
+  async enablePage() {
+    try { await withTimeout(this.send('Page.enable'), 3000, 'Page.enable'); } catch (e) {
+      if (!/^timeout/.test(e.message)) throw e;
+      const err = new Error('the page does not respond; an alert, confirm, prompt or beforeunload dialog is probably open: clear it with: edgectl dialog dismiss');
+      err.code = 'DIALOG'; throw err;
+    }
+  }
+
   async goto(url, { wait = 'load', timeoutMs = 45000 } = {}) {
-    await this.send('Page.enable');
+    await this.enablePage();
     const ev = wait === 'domcontentloaded' ? 'Page.domContentEventFired' : 'Page.loadEventFired';
     const waiter = (wait === 'none' || /^\d+$/.test(String(wait)))
       ? null
       : this.cdp.waitFor(ev, { sessionId: this.sessionId, timeoutMs });
-    const r = await this.send('Page.navigate', { url });
-    if (r.errorText) throw new Error(`navigate ${url}: ${r.errorText}`);
-    if (waiter) await waiter.catch(() => {}); // SPAs that never fire load still continue
+    let r;
+    try { r = await this.send('Page.navigate', { url }); } catch (e) { waiter?.cancel(); throw e; }
+    if (r.errorText) { waiter?.cancel(); throw new Error(`navigate ${url}: ${r.errorText}`); }
+    // No loaderId means a same-document navigation (a #hash or history change): no load event follows.
+    if (waiter && !r.loaderId) waiter.cancel();
+    else if (waiter) await waiter.catch(() => {}); // SPAs that never fire load still continue
     if (/^\d+$/.test(String(wait))) await sleep(Number(wait));
   }
 
-  async evaluate(expression, { timeoutMs = 120000, contextId } = {}) {
-    const r = await withTimeout(this.send('Runtime.evaluate', {
+  // dialog: 'dismiss' (default) or 'accept' answers an alert, confirm, prompt or beforeunload dialog that the code
+  // opens, so the page never stays blocked; the call then fails with code DIALOG and the dialog's text.
+  async evaluate(expression, { timeoutMs = 120000, contextId, dialog: answer = 'dismiss' } = {}) {
+    const dialog = this.cdp.waitFor('Page.javascriptDialogOpening', { sessionId: this.sessionId, timeoutMs: timeoutMs + 1000 });
+    dialog.catch(() => {});
+    try { await this.enablePage(); } catch (e) { dialog.cancel(); throw e; }
+    const run = this.send('Runtime.evaluate', {
       expression, awaitPromise: true, returnByValue: true, userGesture: true, ...(contextId ? { contextId } : {}),
-    }), timeoutMs, 'Runtime.evaluate');
+    });
+    const r = await withTimeout(Promise.race([
+      run,
+      dialog.then(async (d) => {
+        await this.send('Page.handleJavaScriptDialog', { accept: answer === 'accept' }).catch(() => {});
+        if (answer === 'accept') return run; // accepting was asked for: the code goes on and its value counts
+        const e = new Error(`the code opened a ${d.type} dialog ${JSON.stringify(d.message)}; it was dismissed (pass --dialog accept to accept it)`);
+        e.code = 'DIALOG'; throw e;
+      }),
+    ]), timeoutMs, 'Runtime.evaluate').finally(() => dialog.cancel());
     if (r.exceptionDetails) {
       const d = r.exceptionDetails;
       throw new Error(`page error: ${d.exception?.description || d.text}`);
