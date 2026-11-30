@@ -15,7 +15,7 @@ import { resolveProfile } from './platform.mjs';
 import { runGuard } from './guard.mjs';
 import { installBridge, uninstallBridge, listBridges, reloadBridges, extensionDir, EXTENSION_ID } from './bridge.mjs';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'edgectl');
 const BOOL = new Set(['all-tabs', 'full', 'headed', 'new', 'print', 'json', 'raw', 'readonly', 'reuse', 'headers', 'all', 'help', 'bodies-all', 'keep', 'kept', 'open', 'root']);
 const MULTI = new Set(['H', 'header', 'allow', 'include', 'arg', 'url-filter', 'keep-header']);
@@ -126,7 +126,7 @@ function tokenValid(t) {
 function keepToken(key, value) {
   const all = loadKept();
   for (const [k, v] of Object.entries(all)) if (!tokenValid(v)) delete all[k]; // drop expired ones on every write
-  all[key] = value;
+  all[key] = { ...value, exp: value.exp || new Date(Date.now() + DEFAULT_LIFE_MS).toISOString() };
   writeAtomic(KEPT(), JSON.stringify(all, null, 2));
 }
 
@@ -414,8 +414,8 @@ cmds.open = (pos, opt) => withSession(opt, async (s, c) => {
   try {
     await p.goto(pos[0], { wait: opt.wait || 'load' });
   } catch (e) {
-    if (!/net::ERR_|timeout/i.test(e.message)) throw e;
-    const host = new URL(pos[0]).hostname;
+    const host = URL.canParse(pos[0]) ? new URL(pos[0]).hostname : '';
+    if (!host || !/net::ERR_|timeout/i.test(e.message)) throw e; // data:, about: and file: pages have no host to probe
     const why = await reachable(host);
     if (why) throw new PilotError('NETWORK', `${e.message}; ${host} is not reachable from this machine either (${why}): check the network, VPN or proxy`);
     await p.goto(pos[0], { wait: opt.wait || 'load' }); // the host answers: one more try of the page load
@@ -511,9 +511,10 @@ async function fetchInSession(pos, opt, s, c) {
   const url = pos[0];
   if (!url) throw new PilotError('USAGE', 'usage: edgectl fetch URL [-X METHOD] [-H "K: V"] [-d DATA] [--token KEY] [-o FILE]');
   const headers = { ...headerList(opt.H) };
+  let t = null;
   if (opt.token) {
     const kept = loadKept()[opt.token];
-    const t = loadTokens(s.name)[opt.token] || (kept && tokenValid(kept) ? kept : null);
+    t = loadTokens(s.name)[opt.token] || (kept && tokenValid(kept) ? kept : null);
     if (!t) throw new PilotError('NO_TOKEN', `no token "${opt.token}" in session ${s.name}; capture it with: edgectl token --match ... --save ${opt.token}`);
     Object.assign(headers, t.headers);
   }
@@ -557,6 +558,14 @@ async function fetchInSession(pos, opt, s, c) {
     }
   }
   if (r.status === 0) throw new PilotError('FETCH_FAILED', `fetch ${url}: ${r.error}`);
+  // An expired token: the server refused it without acting, so capture it again the way it was captured and resend once.
+  if (r.status === 401 && t?.recipe?.url && !opt.retried) {
+    info(`note: HTTP 401 with token "${opt.token}": capturing it again from ${t.recipe.url}`);
+    const { jwt, ...entry } = await captureToken(c, s, {}, { ...t.recipe, timeout: 45 });
+    saveTokens(s.name, opt.token, entry);
+    if (loadKept()[opt.token]) keepToken(opt.token, entry);
+    return fetchInSession(pos, { ...opt, retried: true }, s, c);
+  }
   emitResponse(r, opt);
 }
 
@@ -627,24 +636,16 @@ async function watchNetwork(c, page, { allTabs = false, enableParams = {} } = {}
   return { on: (fn) => { const off = c.on((m, e, sid) => { if (sessions.has(sid)) fn(m, e, sid); }); return () => { off(); offAttach(); }; } };
 }
 
-cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
-  if (!opt.match) throw new PilotError('USAGE', 'usage: edgectl token [--url PAGE] --match URL_REGEX [--header authorization]... [--save KEY]');
-  const want = (opt.header ? [].concat(opt.header) : ['authorization']).map((h) => h.toLowerCase());
-  const keepExtra = (opt['keep-header'] || []).map((h) => h.toLowerCase());
-  const re = new RegExp(opt.match);
-  const store = loadTokens(s.name);
-  const key = opt.save || null;
-  const kept = key ? loadKept()[key] : null;
-  const prior = opt.reuse && key ? [store[key], kept].find((t) => t && tokenValid(t)) : null;
-  if (prior) {
-    if (!store[key]) saveTokens(s.name, key, prior);
-    out({ key, reused: true, url: prior.url, exp: prior.exp, headers: Object.fromEntries(Object.entries(prior.headers).map(([k, v]) => [k, opt.print ? v : mask(v)])) });
-    return;
-  }
+// Waits for a request matching `match` that carries the wanted headers, optionally after opening `url`.
+// The entry keeps how it was captured, so `fetch --token` can capture it again after an HTTP 401.
+async function captureToken(c, s, opt, { url, match, header, keepHeader = [], timeout }) {
+  const want = (header ? [].concat(header) : ['authorization']).map((h) => h.toLowerCase());
+  const keepExtra = keepHeader.map((h) => h.toLowerCase());
+  const re = new RegExp(match);
   const p = await getPage(c, s, opt);
   const net = await watchNetwork(c, p, { allTabs: true });
   const found = await new Promise((resolve) => {
-    const timer = setTimeout(() => { off(); resolve(null); }, (Number(opt.timeout) || 90) * 1000);
+    const timer = setTimeout(() => { off(); resolve(null); }, (Number(timeout) || 90) * 1000);
     const off = net.on((m, e) => {
       if (m !== 'Network.requestWillBeSent' && m !== 'Network.requestWillBeSentExtraInfo') return;
       const reqUrl = e.request?.url || e.headers?.[':path'] || '';
@@ -658,22 +659,38 @@ cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
       clearTimeout(timer); off();
       resolve({ url: reqUrl || `https://${lower[':authority']}${lower[':path']}`, headers: picked });
     });
-    if (opt.url) p.goto(opt.url, { wait: 'none' }).catch(() => {});
+    if (url) p.goto(url, { wait: 'none' }).catch(() => {});
   });
+  const where = await p.url().catch(() => '?');
   if (!found) {
-    const where = await p.url().catch(() => '?');
     const login = LOGIN_RE.test(where);
     throw new PilotError(login ? 'LOGIN_NEEDED' : 'TOKEN_NOT_FOUND',
-      login ? `the page is on a login screen (${where}); refresh the login: edgectl login <persistent-name> --url ${opt.url || where}, or log in with the real browser and start a new clone`
-        : `no request matching /${opt.match}/ with header(s) ${want.join(', ')} within the timeout; last page ${where}. Try: edgectl net --url ${opt.url || where} --seconds 20`);
+      login ? `the page is on a login screen (${where}); refresh the login: edgectl login <persistent-name> --url ${url || where}, or log in with the real browser and start a new clone`
+        : `no request matching /${match}/ with header(s) ${want.join(', ')} within the timeout; last page ${where}. Try: edgectl net --url ${url || where} --seconds 20`);
   }
-  const k = key || new URL(found.url).host;
   const auth = found.headers.authorization || Object.values(found.headers)[0];
   const jwt = jwtInfo(auth);
-  const entry = { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp };
+  return { url: found.url, headers: found.headers, capturedAt: new Date().toISOString(), exp: jwt?.exp, jwt,
+    recipe: { url: url || (/^https?:/.test(where) ? where : null), match, header: want, keepHeader: keepExtra } };
+}
+
+cmds.token = (pos, opt) => withSession(opt, async (s, c) => {
+  if (!opt.match) throw new PilotError('USAGE', 'usage: edgectl token [--url PAGE] --match URL_REGEX [--header authorization]... [--save KEY]');
+  new RegExp(opt.match); // a bad pattern fails before the page opens
+  const store = loadTokens(s.name);
+  const key = opt.save || null;
+  const kept = key ? loadKept()[key] : null;
+  const prior = opt.reuse && key ? [store[key], kept].find((t) => t && tokenValid(t)) : null;
+  if (prior) {
+    if (!store[key]) saveTokens(s.name, key, prior);
+    out({ key, reused: true, url: prior.url, exp: prior.exp, headers: Object.fromEntries(Object.entries(prior.headers).map(([k, v]) => [k, opt.print ? v : mask(v)])) });
+    return;
+  }
+  const { jwt, ...entry } = await captureToken(c, s, opt, { url: opt.url, match: opt.match, header: opt.header, keepHeader: opt['keep-header'], timeout: opt.timeout });
+  const k = key || new URL(entry.url).host;
   saveTokens(s.name, k, entry);
-  if (opt.keep) keepToken(k, { ...entry, exp: entry.exp || new Date(Date.now() + DEFAULT_LIFE_MS).toISOString() });
-  out({ key: k, url: found.url, jwt, headers: Object.fromEntries(Object.entries(found.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name), ...(opt.keep ? { kept: KEPT() } : {}) });
+  if (opt.keep) keepToken(k, entry);
+  out({ key: k, url: entry.url, jwt, headers: Object.fromEntries(Object.entries(entry.headers).map(([h, v]) => [h, opt.print ? v : mask(v)])), file: tokensFile(s.name), ...(opt.keep ? { kept: KEPT() } : {}) });
 });
 
 cmds.tokens = async (pos, opt) => {

@@ -82,6 +82,8 @@ edgectl fetch 'https://teams.cloud.microsoft/api/chatsvc/apac/v1/users/ME/conver
 
 With `--token KEY` and no session running, `fetch` sends the request from Node with the kept token (`NO_TOKEN` when none is kept, `TOKEN_EXPIRED` within 2 minutes of its expiry), so a polling loop does not need a browser between captures.
 
+With `--token KEY` in a running session, an HTTP 401 makes `fetch` capture the token again the way `token` captured it (same page and pattern) and resend the request once; stderr then notes `capturing it again`. A kept token is updated too.
+
 How `fetch` reaches the server: inside a tab whose origin matches the URL (opening one when needed, so cookies and CORS behave like the app); when the page cannot reach it (CORS), it retries on the origin the app redirected to, then sends the request from Node with the session cookies. In a `--readonly` session a non-GET request never falls back to Node.
 
 ## agent-browser on the session

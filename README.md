@@ -17,8 +17,6 @@ UI work (snapshot, click, fill) goes through [agent-browser](https://www.npmjs.c
 
 ## Install
 
-The repository is private, so the machine needs git access to it (HTTPS credentials or an SSH key for `github.com/ntphiep/edge-pilot`).
-
 ```bash
 claude plugin marketplace add ntphiep/edge-pilot
 claude plugin install edge-pilot@edge-pilot
@@ -71,4 +69,5 @@ From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactl
 | `plugins/edge-pilot/extension/` | Bridge extension for real mode (Manifest V3, chrome.debugger) |
 | `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |
 | `tests/smoke.mjs` | End-to-end test against a local site, in fresh mode and in real mode: `node tests/smoke.mjs` |
+| `.github/workflows/smoke.yml` | GitHub Actions: `tests/smoke.mjs` with Edge and Chrome on Windows, Ubuntu and macOS, on every push and weekly |
 | `tests/live.mjs` | Checks each profile with a connected bridge: a headless clone opens Outlook (or Google Account for a Gmail profile) and must not land on a login page: `node tests/live.mjs` |

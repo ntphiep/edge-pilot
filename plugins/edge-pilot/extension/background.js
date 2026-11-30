@@ -53,7 +53,7 @@ function cdpCookie(c) {
 
 // Version of this script. The manifest version alone can mislead: after an update Edge may keep running the old
 // service worker script while getManifest() already reports the new version.
-const CODE_VERSION = '0.6.0';
+const CODE_VERSION = '0.7.0';
 
 const ops = {
   hello: () => profileInfo(),

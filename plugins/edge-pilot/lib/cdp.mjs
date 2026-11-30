@@ -158,15 +158,19 @@ export class Page {
     const run = this.send('Runtime.evaluate', {
       expression, awaitPromise: true, returnByValue: true, userGesture: true, ...(contextId ? { contextId } : {}),
     });
+    let opened = null;
+    const dismissed = (d) => Object.assign(new Error(`the code opened a ${d.type} dialog ${JSON.stringify(d.message)}; it was dismissed (pass --dialog accept to accept it)`), { code: 'DIALOG' });
     const r = await withTimeout(Promise.race([
       run,
       dialog.then(async (d) => {
+        opened = d;
         await this.send('Page.handleJavaScriptDialog', { accept: answer === 'accept' }).catch(() => {});
         if (answer === 'accept') return run; // accepting was asked for: the code goes on and its value counts
-        const e = new Error(`the code opened a ${d.type} dialog ${JSON.stringify(d.message)}; it was dismissed (pass --dialog accept to accept it)`);
-        e.code = 'DIALOG'; throw e;
+        throw dismissed(d);
       }),
     ]), timeoutMs, 'Runtime.evaluate').finally(() => dialog.cancel());
+    // Through the bridge on Linux the evaluate result can arrive before the dialog answer is confirmed.
+    if (opened && answer !== 'accept') throw dismissed(opened);
     if (r.exceptionDetails) {
       const d = r.exceptionDetails;
       throw new Error(`page error: ${d.exception?.description || d.text}`);

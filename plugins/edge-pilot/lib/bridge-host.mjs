@@ -12,7 +12,7 @@ import fsp from 'node:fs/promises';
 import { acceptUpgrade, localRequestAllowed } from './wsserver.mjs';
 import { pilotHome } from './platform.mjs';
 
-const HOST_VERSION = '0.6.0';
+const HOST_VERSION = '0.7.0';
 const MAX_TO_EXT = 1024 * 1024 - 1024; // Chromium limit for one message from the host is 1 MB
 const BRIDGES = path.join(pilotHome(), 'bridges');
 const PAGE = '\u0000page'; // session key of a page-level WebSocket client (messages without sessionId)

@@ -1,6 +1,6 @@
 {
   "name": "edge-pilot",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Drive Microsoft Edge or Chrome with your real logins: token capture and in-page API calls, network discovery, agent-browser UI control, read-only guard, screenshots. Windows, Linux, macOS.",
   "author": { "name": "ntphiep" },
   "keywords": ["browser", "edge", "cdp", "automation", "m365", "playwright", "agent-browser"]

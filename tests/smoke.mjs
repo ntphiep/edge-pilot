@@ -20,11 +20,13 @@ const PAGE = `<!doctype html><title>Smoke</title><h1 id="h">hello</h1>
 <script>fetch('/api/data', { headers: { Authorization: 'Bearer test-token-1234567890' } });
 new Worker('/worker.js');
 fetch('/api/echo', { method: 'POST', body: 'request-body-42' }).catch(() => {});
+fetch('/api/gen').then((r) => r.text()).then((g) => fetch('/api/rot', { headers: { Authorization: 'Bearer rot-token-' + g } }));
 setTimeout(() => { document.body.dataset.ready = '1'; }, 1500);</script>
 <iframe src="/inner"></iframe>`;
 // Web apps such as Teams call their APIs from workers; token capture must see those requests too.
 const WORKER = `fetch('/api/worker', { headers: { Authorization: 'Bearer worker-token-0987654321' } });`;
 
+let gen = 1;
 const server = http.createServer((req, res) => {
   if (req.url === '/') { res.setHeader('content-type', 'text/html'); res.setHeader('set-cookie', 'sid=abc; Path=/'); return res.end(PAGE); }
   if (req.url === '/api/data') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || null, method: req.method })); }
@@ -33,6 +35,9 @@ const server = http.createServer((req, res) => {
   if (req.url === '/inner') { res.setHeader('content-type', 'text/html'); return res.end('<p id="in">inner</p>'); }
   if (req.url === '/x') { res.setHeader('content-type', 'text/html'); return res.end(`<title>X</title><iframe src="http://localhost:${server.address().port}/inner"></iframe>`); }
   if (req.url === '/api/echo') { res.setHeader('content-type', 'application/json'); return res.end('{"echo":true}'); }
+  // a token that the test rotates: the old one gets 401, the page fetches with the current one
+  if (req.url === '/api/gen') return res.end(String(gen));
+  if (req.url === '/api/rot') { const ok = req.headers.authorization === `Bearer rot-token-${gen}`; res.statusCode = ok ? 200 : 401; return res.end(JSON.stringify({ gen: ok ? gen : null })); }
   if (req.url === '/api/denied') { res.statusCode = 401; return res.end('{}'); }
   if (req.url === '/file.txt') { res.setHeader('content-disposition', 'attachment; filename="file.txt"'); return res.end('file body'); }
   res.statusCode = 404; res.end('no');
@@ -143,10 +148,17 @@ async function suite(mode) {
     await run(['close-tab', '-s', S]);
     const tl2 = json(await run(['tabs', '-s', S]));
     ck('close-tab closes it', !tl2.some((t) => t.id === nt0.tab), JSON.stringify(tl2));
+    const du = await run(['open', 'data:text/html,<p>x</p>', '-s', S], { allowFail: true });
+    ck('open of a data: URL never blames the network', !/NETWORK/.test(du.stderr), du.stderr);
+    await run(['open', `${BASE}/`, '-s', S]);
     const cd = json(await run(['cdp', '-s', S]));
     ck('cdp gives a DevTools WebSocket address', /^wss?:\/\//.test(cd.ws) && cd.playwright.includes('connect_over_cdp'), JSON.stringify(cd));
     const dn = await run(['fetch', `${BASE}/api/denied`, '-s', S], { allowFail: true });
     ck('fetch 401 explains the expired login', /note: HTTP 401/.test(dn.stderr), dn.stderr);
+    json(await run(['token', '--url', `${BASE}/`, '--match', '/api/rot', '--save', 'rot', '-s', S, '--timeout', '20']));
+    gen++; // the server now refuses the captured token
+    const rf = await run(['fetch', `${BASE}/api/rot`, '--token', 'rot', '-s', S], { allowFail: true });
+    ck('fetch --token captures an expired token again and resends', rf.ok && JSON.parse(rf.stdout).gen === gen && /capturing it again/.test(rf.stderr), rf.stdout + rf.stderr);
     if (mode === 'fresh') {
       const ne = await run(['open', 'https://edge-pilot-smoke.invalid/', '-s', S], { allowFail: true });
       ck('open on an unreachable host reports the network', /NETWORK/.test(ne.stderr), ne.stderr);
