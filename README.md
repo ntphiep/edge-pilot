@@ -71,3 +71,4 @@ From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactl
 | `plugins/edge-pilot/extension/` | Bridge extension for real mode (Manifest V3, chrome.debugger) |
 | `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |
 | `tests/smoke.mjs` | End-to-end test against a local site, in fresh mode and in real mode: `node tests/smoke.mjs` |
+| `tests/live.mjs` | Checks each profile with a connected bridge: a headless clone opens Outlook (or Google Account for a Gmail profile) and must not land on a login page: `node tests/live.mjs` |

@@ -126,7 +126,7 @@ async function suite(mode) {
     ck('send a raw DevTools command', sd.result?.value === 3, JSON.stringify(sd));
     const dg = await run(['eval', 'confirm("sure?")', '-s', S], { allowFail: true });
     const after = (await run(['eval', '1+1', '-s', S])).stdout.trim();
-    ck('a dialog opened by eval is dismissed and reported', /"DIALOG"/.test(dg.stderr) && /sure\?/.test(dg.stderr) && after === '2', dg.stderr + after);
+    ck('a dialog opened by eval is dismissed and reported', /"DIALOG"/.test(dg.stderr) && /sure\?/.test(dg.stderr) && after === '2', `out=${dg.stdout.trim()} err=${dg.stderr.trim()} after=${after}`);
     ck('eval --dialog accept returns the value', (await run(['eval', 'confirm("ok?")', '--dialog', 'accept', '-s', S])).stdout.trim() === 'true');
     const t0 = Date.now(); const hn = json(await run(['open', `${BASE}/#part`, '-s', S]));
     ck('same-document navigation returns at once', hn.url.endsWith('#part') && Date.now() - t0 < 10000, `${Date.now() - t0} ms`);
@@ -137,6 +137,14 @@ async function suite(mode) {
       const dd = json(await run(['dialog', 'dismiss', '-s', S]));
       ck('a dialog left open is detected and its tab replaced', /"DIALOG"/.test(bl.stderr) && dd.replacedTab && (await run(['eval', '1+1', '-s', S])).stdout.trim() === '2', bl.stderr + JSON.stringify(dd));
     }
+    const nt0 = json(await run(['open', `${BASE}/inner`, '--new', '-s', S]));
+    const tl = json(await run(['tabs', '-s', S]));
+    ck('tabs lists the new tab as current', tl.some((t) => t.current && t.id === nt0.tab && t.url.endsWith('/inner')), JSON.stringify(tl));
+    await run(['close-tab', '-s', S]);
+    const tl2 = json(await run(['tabs', '-s', S]));
+    ck('close-tab closes it', !tl2.some((t) => t.id === nt0.tab), JSON.stringify(tl2));
+    const cd = json(await run(['cdp', '-s', S]));
+    ck('cdp gives a DevTools WebSocket address', /^wss?:\/\//.test(cd.ws) && cd.playwright.includes('connect_over_cdp'), JSON.stringify(cd));
     const dn = await run(['fetch', `${BASE}/api/denied`, '-s', S], { allowFail: true });
     ck('fetch 401 explains the expired login', /note: HTTP 401/.test(dn.stderr), dn.stderr);
     if (mode === 'fresh') {
@@ -214,6 +222,10 @@ async function profileChecks() {
     const dpr = (await run(['eval', 'devicePixelRatio', '-s', Z])).stdout.trim();
     ck0('clone drops the per-site zoom of the real profile', dpr === '1', dpr);
   } finally { await run(['stop', Z], { allowFail: true }); }
+  const pr = json(await run(['profiles', '--browser', browser]));
+  ck0('profiles lists the account of each profile', pr.profiles.some((p) => p.dir === 'Profile 7' && /seven@example\.com/.test(JSON.stringify(p))), JSON.stringify(pr.profiles));
+  const im = await run(['import', 'imp', '--profile', 'seven', '--browser', browser], { allowFail: true });
+  ck0('import seeds a persistent profile that persist lists', im.ok && JSON.stringify(json(await run(['persist']))).includes('imp'), im.stdout + im.stderr);
   const rm = json(await run(['alias', '--remove', 'seven']));
   ck0('alias --remove', rm.existed === true && !('seven' in json(await run(['alias']))), JSON.stringify(rm));
 }
@@ -245,6 +257,15 @@ try {
   await profileChecks();
   ENV = { ...process.env, EDGE_PILOT_HOME: path.join(TMP, 'home-fresh') }; // kept tokens stay out of the real home
   await suite('fresh');
+  // Subagents run edgectl side by side: two sessions started at once must not share a port, folder or tab.
+  const P = [1, 2].map((i) => `smokepar${i}${process.pid}`);
+  const ps = (await Promise.all(P.map((n) => run(['start', n, '--mode', 'fresh', '--browser', browser])))).map(json);
+  await Promise.all(P.map((n, i) => run(['open', `${BASE}/#${i}`, '-s', n])));
+  const hs = await Promise.all(P.map((n) => run(['eval', 'location.hash', '-s', n])));
+  check('[parallel] two sessions started at once stay apart', ps[0].port !== ps[1].port && hs.map((h) => h.stdout.trim()).join() === '#0,#1', JSON.stringify(ps.map((p) => p.port)) + hs.map((h) => h.stdout + h.stderr).join());
+  await Promise.all(P.map((n) => run(['stop', n], { allowFail: true })));
+  const g = json(await run(['gc']));
+  check('[gc] gc runs and reports', typeof g.agentBrowserFiles === 'number' && Array.isArray(g.records) && !JSON.stringify(json(await run(['ls']))).includes('smokepar'), JSON.stringify(g));
   if (!noReal) {
     realChild = await realBrowser();
     if (realChild) {
