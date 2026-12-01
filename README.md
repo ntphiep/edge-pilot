@@ -68,6 +68,7 @@ From then on `edgectl start s1 --profile "Profile 1"` opens that profile, exactl
 | `plugins/edge-pilot/lib/` | CDP client, sessions, read-only guard, commands, bridge host |
 | `plugins/edge-pilot/extension/` | Bridge extension for real mode (Manifest V3, chrome.debugger) |
 | `plugins/edge-pilot/skills/browser/` | Skill, command reference, session guide, recipes |
+| `docs/architecture.drawio` | Architecture diagram (PNG export `docs/architecture.png`, logo sources `docs/logos/SOURCES.md`) |
 | `tests/smoke.mjs` | End-to-end test against a local site, in fresh mode and in real mode: `node tests/smoke.mjs` |
 | `.github/workflows/smoke.yml` | GitHub Actions: `tests/smoke.mjs` with Edge and Chrome on Windows, Ubuntu and macOS, on every push and weekly |
 | `tests/live.mjs` | Checks each profile with a connected bridge: a headless clone opens Outlook (or Google Account for a Gmail profile) and must not land on a login page: `node tests/live.mjs` |
