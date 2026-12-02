@@ -14,6 +14,11 @@ const EDGECTL = path.join(ROOT, 'plugins', 'edge-pilot', 'bin', 'edgectl');
 const browser = process.argv.includes('--browser') ? process.argv[process.argv.indexOf('--browser') + 1] : 'edge';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-pilot-smoke-'));
 const noReal = process.argv.includes('--no-real');
+// On Windows `bridge install` registers the native messaging host under HKCU, which the user's own browsers share.
+// Keep what was there and put it back, or the user's bridge points at the deleted test folder after this run.
+const HOST_KEYS = process.platform === 'win32' ? ['Microsoft\\Edge', 'Google\\Chrome'].map((b) => `HKCU\\Software\\${b}\\NativeMessagingHosts\\com.edge_pilot.bridge`) : [];
+const readHost = (k) => /REG_SZ\s+(.+)/.exec(spawnSync('reg', ['query', k, '/ve'], { encoding: 'utf8' }).stdout || '')?.[1].trim() || null;
+const savedHosts = HOST_KEYS.map((k) => [k, readHost(k)]);
 
 const PAGE = `<!doctype html><title>Smoke</title><h1 id="h">hello</h1>
 <a id="dl" href="/file.txt" download>download</a>
@@ -292,6 +297,8 @@ try {
 } finally {
   if (realChild) { try { process.kill(process.platform.startsWith('win') ? realChild.pid : -realChild.pid); } catch { realChild.kill(); } }
   server.close();
+  for (const [k, v] of savedHosts) spawnSync('reg', v ? ['add', k, '/ve', '/t', 'REG_SZ', '/d', v, '/f'] : ['delete', k, '/f'], { stdio: 'ignore' });
+  if (savedHosts.length) check('[bridge] the user\'s host registration is restored', savedHosts.every(([k, v]) => readHost(k) === v), JSON.stringify(savedHosts.map(([k]) => readHost(k))));
   await new Promise((r) => setTimeout(r, 1000));
   fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
   console.log(failures ? `${failures} check(s) failed` : 'all checks passed');
